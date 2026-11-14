@@ -102,6 +102,7 @@ settings_lock = asyncio.Lock()
 onvif_events = OnvifEventHub()
 rtsp_output = None
 body_bridges = {}
+body_bridge_lock = asyncio.Lock()
 ddns_status = {
     "state": "disabled",
     "last_update": None,
@@ -388,22 +389,32 @@ async def restart_ddns_task():
 
 
 async def ensure_body_bridge(cid: str):
-    camera = manager.cameras.get(cid)
-    shared = body_bridges.get("_shared")
-    if camera is None or camera.get("model_id") != "body" or not camera.get("enabled", True):
-        body_bridges.pop(cid, None)
-        if shared is not None and not any(
-            item.get("model_id") == "body" and item.get("enabled", True)
-            for item in manager.cameras.values()
-        ):
-            body_bridges.pop("_shared", None)
+    async with body_bridge_lock:
+        camera = manager.cameras.get(cid)
+        shared = body_bridges.get("_shared")
+        if camera is None or camera.get("model_id") != "body" or not camera.get("enabled", True):
+            body_bridges.pop(cid, None)
+            if shared is not None and not any(
+                item.get("model_id") == "body" and item.get("enabled", True)
+                for item in manager.cameras.values()
+            ):
+                body_bridges.pop("_shared", None)
+                await shared.close()
+            return
+        # The native bridge can exit after a stale capture fd or an external
+        # process failure while the application itself stays alive. Recreate
+        # the single shared detector before the next camera submits a frame.
+        if shared is not None and not shared.is_alive():
+            for key, value in list(body_bridges.items()):
+                if value is shared:
+                    body_bridges.pop(key, None)
             await shared.close()
-        return
-    if shared is None:
-        shared = BodyInferenceBridge("shared", BODY_MODEL)
-        await shared.start()
-        body_bridges["_shared"] = shared
-    body_bridges[cid] = shared
+            shared = None
+        if shared is None:
+            shared = BodyInferenceBridge("shared", BODY_MODEL)
+            await shared.start()
+            body_bridges["_shared"] = shared
+        body_bridges[cid] = shared
 
 
 async def inference_loop(cid):
@@ -441,14 +452,20 @@ async def inference_loop(cid):
                 # legacy YOLO semaphore would cap four 5 FPS cameras at one
                 # request every ~160 ms.
                 bridge = body_bridges.get(cid)
-                if bridge is None:
+                if bridge is None or not bridge.is_alive():
+                    await ensure_body_bridge(cid)
+                    bridge = body_bridges.get(cid)
+                if bridge is None or not bridge.is_alive():
                     raise RuntimeError("人体检测桥接进程未启动")
                 native = manager.native_images.get(cid)
-                if native is not None:
+                native_fd = camera.get("_native_fd")
+                if native is not None and native_fd is not None:
                     # Hardware capture already provides NV12. Submit it
                     # directly to the TROS Image subscriber; this avoids the
                     # CPU JPEG encode/decode path entirely.
-                    result = await bridge.infer_nv12(native, cid, camera.get("_native_fd"))
+                    result = await bridge.infer_nv12(native, cid, native_fd)
+                elif getattr(bgr, "ndim", 0) == 2:
+                    raise RuntimeError("人体检测等待硬件采集共享内存就绪")
                 else:
                     result = await bridge.infer(bgr, cid, None)
             else:
@@ -602,6 +619,11 @@ async def inference_loop(cid):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            if model_id == "body":
+                try:
+                    await ensure_body_bridge(cid)
+                except Exception:
+                    log.exception("人体检测桥接重启失败 camera=%s", cid)
             camera["inference_error"] = str(exc)
             camera.update(
                 detection_count=0,

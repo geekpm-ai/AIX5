@@ -527,6 +527,17 @@ class BodyInferenceBridge:
         self._scalers = {}
         self._closed = False
 
+    def is_alive(self) -> bool:
+        """Return whether both the shell bridge and its socket are usable."""
+
+        return bool(
+            not self._closed
+            and self.process is not None
+            and self.process.returncode is None
+            and self.writer is not None
+            and not self.writer.is_closing()
+        )
+
     async def start(self):
         native = str(Path(__file__).resolve().parent.parent / "native/rdk_body_bridge")
         command = (
@@ -656,6 +667,11 @@ class BodyInferenceBridge:
 
         if nv12.ndim != 2 or nv12.shape[0] % 3 != 0:
             raise ValueError("人体检测 NV12 帧尺寸无效")
+        if native_fd is None or int(native_fd) < 0:
+            # A capture worker may be between stop and restart while its last
+            # NV12 array is still cached. Do not send an invalid owner fd to
+            # native; that used to terminate the shared bridge process.
+            raise RuntimeError("人体检测等待硬件采集共享内存就绪")
         height = nv12.shape[0] * 2 // 3
         width = nv12.shape[1]
         started = time.monotonic()
@@ -671,10 +687,7 @@ class BodyInferenceBridge:
         preprocess_ms = 0.0
         target_height = source_height
         target_width = source_width
-        if native_fd is not None:
-            payload = _encode_packet(source_id, sequence, struct.pack("!II", os.getpid(), native_fd), encoding=4)
-        else:
-            payload = _encode_packet(source_id, sequence, prepared, encoding=3)
+        payload = _encode_packet(source_id, sequence, struct.pack("!II", os.getpid(), native_fd), encoding=4)
         waiter = loop.create_future()
         self._waiters[frame_id] = waiter
         send_started = time.monotonic()

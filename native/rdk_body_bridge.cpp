@@ -129,6 +129,16 @@ class BodyBridgeNode final : public rclcpp::Node {
     subscription_ = create_subscription<ai_msgs::msg::PerceptionTargets>("/aix5/body/shared/out", 10, std::bind(&BodyBridgeNode::on_result, this, std::placeholders::_1));
   }
   void publish_latest(const std::string &source, uint32_t sequence, int owner_pid, int owner_fd) {
+    // A capture worker can disappear between publishing its latest frame and
+    // closing the duplicated fd. Never pass an invalid /proc path to
+    // CaptureRing: the uncaught constructor exception used to terminate this
+    // bridge and leave the Python inference loop connected to a dead socket.
+    if (owner_pid <= 0 || owner_fd < 0) {
+      std::cerr << "invalid capture owner source=" << source
+                << " pid=" << owner_pid << " fd=" << owner_fd << std::endl;
+      send_empty(source + ":" + std::to_string(sequence));
+      return;
+    }
     auto ring = rings_.find(source);
     // The Python capture worker duplicates its ring fd. After a reconnect the
     // new process can reuse the same numeric fd, so fd-only caching would
@@ -136,8 +146,19 @@ class BodyBridgeNode final : public rclcpp::Node {
     // Pair the fd with the owning PID to force a remap on every capture
     // process restart.
     if (ring == rings_.end() || ring_fds_[source] != owner_fd || ring_pids_[source] != owner_pid) {
-      if (ring != rings_.end()) rings_.erase(ring);
-      ring = rings_.emplace(source, std::make_unique<CaptureRing>(owner_pid, owner_fd)).first;
+      try {
+        if (ring != rings_.end()) rings_.erase(ring);
+        ring = rings_.emplace(source, std::make_unique<CaptureRing>(owner_pid, owner_fd)).first;
+      } catch (const std::exception &error) {
+        std::cerr << "capture ring open failed source=" << source
+                  << " pid=" << owner_pid << " fd=" << owner_fd
+                  << " error=" << error.what() << std::endl;
+        rings_.erase(source);
+        ring_fds_.erase(source);
+        ring_pids_.erase(source);
+        send_empty(source + ":" + std::to_string(sequence));
+        return;
+      }
       ring_fds_[source] = owner_fd;
       ring_pids_[source] = owner_pid;
     }
@@ -168,6 +189,7 @@ class BodyBridgeNode final : public rclcpp::Node {
     if (!dropped_frame.empty()) send_empty(dropped_frame);
     publisher_->publish(std::move(loaned));
   }
+  void send_empty_frame(const std::string &frame_id) { send_empty(frame_id); }
  private:
   void send_empty(const std::string &frame_id) { const std::string payload = "{\"frame_id\":\"" + json_escape(frame_id) + "\",\"detections\":[]}"; uint32_t size = htonl(payload.size()); std::lock_guard<std::mutex> lock(socket_mutex_); write_all(socket_fd_, &size, sizeof(size)); write_all(socket_fd_, payload.data(), payload.size()); }
   void on_result(const ai_msgs::msg::PerceptionTargets::ConstSharedPtr &message) {
@@ -211,7 +233,10 @@ int main(int argc, char **argv) {
       uint32_t owner_pid=0, owner_fd=0; std::memcpy(&owner_pid,packet.data()+7+source_len,4); std::memcpy(&owner_fd,packet.data()+11+source_len,4);
       node->publish_latest(source,sequence,static_cast<int>(ntohl(owner_pid)),static_cast<int>(ntohl(owner_fd)));
     } else if (encoding == 3) {
-      node->publish_latest(source,sequence,0,-1);
+      // Python must not submit NV12 without its owning capture fd. Keep this
+      // compatibility branch harmless while a capture worker is reconnecting.
+      std::cerr << "missing capture fd source=" << source << std::endl;
+      node->send_empty_frame(source + ":" + std::to_string(sequence));
     } }
   close(client); close(server); rclcpp::shutdown(); if (ros_thread.joinable()) ros_thread.join(); node.reset(); return 0;
 }

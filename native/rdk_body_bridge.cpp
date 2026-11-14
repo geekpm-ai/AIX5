@@ -98,16 +98,31 @@ class CaptureRing {
   }
   ~CaptureRing() { if (map_) munmap(map_, size_); if (fd_ >= 0) close(fd_); }
   bool latest(std::vector<uint8_t> &frame, int &width, int &height) {
-    for (int retry = 0; retry < 20; ++retry) {
+    // The capture writer uses one global seqlock for the whole ring.  With
+    // four cameras feeding one detector, the writer can publish the next
+    // slot while we are copying the previous active slot.  A changed global
+    // sequence does not invalidate that previous slot unless the writer has
+    // wrapped around and is writing the same slot again.  Treating every
+    // sequence change as a failed read caused the bridge to emit empty
+    // results continuously under normal load, so the UI showed no boxes.
+    for (int retry = 0; retry < 100; ++retry) {
       uint64_t sequence_1 = __atomic_load_n(reinterpret_cast<uint64_t *>(map_), __ATOMIC_ACQUIRE);
       if (!sequence_1 || (sequence_1 & 1U)) { std::this_thread::yield(); continue; }
       CaptureHeader header{}; std::memcpy(&header, map_, sizeof(header)); uint32_t slots = 0; std::memcpy(&slots, header.reserved, sizeof(slots));
       if (slots < 2 || slots > 8 || header.width < 16 || header.height < 16 || header.data_size != header.width * header.height * 3 / 2 || header.active_slot >= slots) continue;
-      size_t offset = sizeof(CaptureHeader) + static_cast<size_t>(header.active_slot) * header.data_size;
+      const uint32_t slot = header.active_slot;
+      size_t offset = sizeof(CaptureHeader) + static_cast<size_t>(slot) * header.data_size;
       if (offset + header.data_size > size_) continue;
       frame.resize(header.data_size); std::memcpy(frame.data(), map_ + offset, header.data_size); std::atomic_thread_fence(std::memory_order_acquire);
       uint64_t sequence_2 = __atomic_load_n(reinterpret_cast<uint64_t *>(map_), __ATOMIC_ACQUIRE);
-      if (sequence_1 == sequence_2 && !(sequence_2 & 1U)) { width = header.width; height = header.height; return true; }
+      CaptureHeader after{}; std::memcpy(&after, map_, sizeof(after));
+      if ((sequence_2 & 1U) || after.width != header.width || after.height != header.height || after.data_size != header.data_size) continue;
+      // If the active slot changed, the slot copied above is still protected
+      // by the ring until the writer wraps to it.  If it did not change, the
+      // sequence must also be unchanged; otherwise that exact slot may have
+      // been rewritten during the copy.
+      if (after.active_slot == slot && sequence_1 != sequence_2) continue;
+      width = header.width; height = header.height; return true;
     }
     std::cerr << "ring latest failed" << std::endl;
     return false;

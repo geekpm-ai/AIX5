@@ -3,7 +3,7 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, Field, field_validator, model_validator
 from .labels import BODY_LABELS, COCO_LABELS
-from .config import DEFAULT_DETECTION_CONFIDENCE, DEFAULT_SETTINGS
+from .config import DEFAULT_DETECTION_CONFIDENCE, DEFAULT_SETTINGS, DEFAULT_LARGE_MODEL_SETTINGS
 
 
 def validate_labels(values):
@@ -205,6 +205,32 @@ class RemoteAccessConfig(BaseModel):
         return self
 
 
+class LargeModelConfig(BaseModel):
+    enabled: bool = True
+    min_interval_seconds: int = Field(default=60, ge=0, le=86400, strict=True)
+    prompt: str = Field(default=DEFAULT_LARGE_MODEL_SETTINGS["prompt"], min_length=1, max_length=4096)
+
+    @field_validator("prompt")
+    @classmethod
+    def valid_prompt(cls, value):
+        value = value.strip()
+        if not value or "\x00" in value:
+            raise ValueError("提示词不能为空或包含空字符")
+        return value
+
+
+class LargeModelPatch(BaseModel):
+    enabled: bool | None = None
+    min_interval_seconds: int | None = Field(default=None, ge=0, le=86400, strict=True)
+    prompt: str | None = Field(default=None, min_length=1, max_length=4096)
+
+    @model_validator(mode="after")
+    def no_null_fields(self):
+        if any(getattr(self, key) is None for key in self.model_fields_set):
+            raise ValueError("大模型配置字段不能为 null")
+        return self
+
+
 class SettingsConfig(BaseModel):
     timezone: str = Field(default=DEFAULT_SETTINGS["timezone"], min_length=1, max_length=64)
     allow_software_fallback: bool = False
@@ -213,6 +239,7 @@ class SettingsConfig(BaseModel):
     max_event_storage_mb: int = Field(default=2048, ge=16, le=8192)
     base_url: str = Field(max_length=255)
     remote_access: RemoteAccessConfig = Field(default_factory=RemoteAccessConfig)
+    large_model: LargeModelConfig = Field(default_factory=LargeModelConfig)
 
     @field_validator("timezone")
     @classmethod

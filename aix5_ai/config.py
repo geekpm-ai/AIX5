@@ -57,6 +57,17 @@ def model_confidence_threshold(model_id: str) -> float:
     return float(MODELS[model_id].get("confidence_threshold", DEFAULT_DETECTION_CONFIDENCE))
 
 
+DEFAULT_VLM_PROMPT = (
+    "用一句简短中文描述图片中清晰可见的人物、动作和场景，最多20个字。"
+    "没有明确人物时只描述室内布局和家具物品，不把衣架或衣服当作人物。"
+    "只输出描述，不解释，不推测身份、危险或事件原因。忽略时间水印和检测框。"
+)
+DEFAULT_LARGE_MODEL_SETTINGS = {
+    "enabled": True,
+    "min_interval_seconds": 60,
+    "prompt": DEFAULT_VLM_PROMPT,
+}
+
 DEFAULT_SETTINGS = {
     "timezone": "Asia/Shanghai",
     "preview_resolution": "960x540",
@@ -64,6 +75,7 @@ DEFAULT_SETTINGS = {
     "retention_days": 7,
     "max_event_storage_mb": 2048,
     "base_url": os.getenv("AIX5_BASE_URL", f"http://127.0.0.1:{PORT}"),
+    "large_model": DEFAULT_LARGE_MODEL_SETTINGS,
     "remote_access": {
         "enabled": False,
         "provider": "cloudflare",

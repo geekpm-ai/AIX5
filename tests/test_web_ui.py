@@ -35,6 +35,25 @@ def test_linkage_page_uses_onvif_configuration_only():
     assert "saveSettings()" not in linkage
 
 
+def test_top_tabs_use_short_labels_and_product_order():
+    start = INDEX.index('<nav class="tabs">')
+    end = INDEX.index('</nav>', start)
+    tabs = INDEX[start:end]
+    expected = [
+        ('preview', '预览'),
+        ('events', '事件'),
+        ('rules', '规则'),
+        ('devices', '设备'),
+        ('linkage', '联动'),
+        ('system', '系统'),
+    ]
+    positions = []
+    for tab_id, label in expected:
+        marker = f'data-tab="{tab_id}">{label}</button>'
+        positions.append(tabs.index(marker))
+    assert positions == sorted(positions)
+
+
 def test_linkage_status_refresh_reads_onvif_event_state():
     """The linkage status action should query the ONVIF gateway diagnostics endpoint."""
     assert "async function loadOnvifStatus()" in INDEX
@@ -63,6 +82,9 @@ def test_events_use_thumbnail_grid_cards():
     assert "event-card" in INDEX
     assert "event-thumb" in INDEX
     assert "eventImageUrl(event)" in INDEX
+    assert "event-overlay" in INDEX
+    assert "drawEventOverlay" in INDEX
+    assert "bboxes" in INDEX
     assert "formatEventTimestamp(event)" in INDEX
     assert 'class="event-image-link"' in INDEX
     assert 'aria-controls="eventImageDialog"' in INDEX
@@ -70,6 +92,11 @@ def test_events_use_thumbnail_grid_cards():
     assert 'download="aix5-events.csv"' in INDEX
     assert "查看原图" not in INDEX
     assert "已记录" not in INDEX
+
+
+def test_settings_cards_drop_number_and_label_badges():
+    """Card heads stay uniform: no orange 01 / AI / 02 / 03 style prefixes."""
+    assert "settings-card-number" not in INDEX
 
 
 def test_system_settings_show_network_addresses_and_ddns_controls():
@@ -274,11 +301,11 @@ function timelineFor(date){
   const start=Date.parse(date+'T00:00:00+08:00')/1000,end=start+86400;
   return {date,timezone:'Asia/Shanghai',start,end,now:now/1000,total:125,buckets:Array.from({length:288},(_,i)=>({start:start+i*300,end:start+(i+1)*300,count:i===2?12:0}))};
 }
-function pageData(cursor){const offset=cursor==='page-2'?60:cursor==='page-3'?120:0,size=Math.min(60,125-offset);return {total:125,has_more:offset+size<125,next_cursor:offset+size<125?'page-'+(offset===0?2:3):null,items:Array.from({length:size},(_,i)=>({id:'e-'+(offset+i),created:now/1000-offset-i,camera_name:'入口',camera_id:'cam-a',event_type:'target_detected',target_type:'person',confidence:.8}))}}
+function pageData(offset){offset=Number(offset)||0;const size=Math.min(60,125-offset);return {total:125,has_more:offset+size<125,next_cursor:offset+size<125?'page-'+(offset===0?2:3):null,items:Array.from({length:size},(_,i)=>({id:'e-'+(offset+i),created:now/1000-offset-i,camera_name:'入口',camera_id:'cam-a',event_type:'target_detected',target_type:'person',confidence:.8}))}}
 apiImpl=async url=>{
  const parsed=new URL(url,'http://test');
  if(parsed.pathname==='/api/settings')return {timezone:'Asia/Shanghai'};
- if(parsed.pathname==='/api/events/page')return pageData(parsed.searchParams.get('cursor'));
+ if(parsed.pathname==='/api/events/page')return pageData(parsed.searchParams.get('offset'));
  if(parsed.pathname==='/api/events/timeline')return timelineFor(parsed.searchParams.get('date'));
  if(parsed.pathname==='/api/events/summary')return {total:2543,oldest:now/1000-86400,newest:now/1000,retention_days:7,max_event_storage_mb:2048,event_bytes:140000000};
  throw Error('Unexpected request '+url);
@@ -315,11 +342,26 @@ eventTimelineData=timelineFor('2026-10-31');eventTimelineReadAt=now;
 const beforeHover=calls.length;showEventTimelineHover(2);assert.equal(calls.length,beforeHover);
 assert.match($('#eventTimelineHover').textContent,/12 条事件/);
 const range=eventTimelineRangeFor(2,4);assert.equal(range.end-range.start,900);assert.equal(range.count,12);
-await selectEventTimeline(2,4);
-query=eventFilterQuery();assert.equal(query.get('start'),'2026-10-30T16:10:00.000Z');assert.equal(query.get('end'),'2026-10-30T16:25:00.000Z');
-assert.equal(eventPageIndex,0);assert.equal($('#eventResultsHeading').scrolled,true);
-await showFullDayEvents();assert.equal(eventTimelineRange,null);assert.equal($('#eventStartTime').value,'');
+const located=[makeNode(),makeNode(),makeNode()];
+document.querySelectorAll=()=>located;
+await locateEventTimeline(2,4);
+// Locating keeps the whole day listed and never narrows the time filter.
+query=eventFilterQuery();assert.equal(query.get('start'),'2026-10-31T00:00:00');assert.equal(query.get('end'),'2026-11-01T00:00:00');
+assert.equal($('#eventStartTime').value,'');assert.equal($('#eventEndTime').value,'');
+assert.equal(eventTimelineFocus.start,range.start);assert.equal(eventPageIndex,0);
+assert.equal(calls.filter(url=>url.startsWith('/api/events/page?')).pop().includes('offset=0'),true);
+await showFullDayEvents();assert.equal(eventTimelineFocus,null);assert.equal($('#eventStartTime').value,'');
 await showAllEventDates();query=eventFilterQuery();assert.equal(query.has('start'),false);assert.equal(query.has('end'),false);assert.equal(eventPageIndex,0);
+
+// Locating highlights the slot's own events and falls back to the nearest older one.
+eventRecords=[{created:1000},{created:900},{created:800}];
+locateEventCards({start:850,end:950});
+assert.equal(located[1].classList.contains('is-located'),true);assert.equal(located[0].classList.contains('is-located'),false);
+assert.equal(located[1].scrolled,true);
+locateEventCards({start:700,end:750});
+assert.equal(located[2].classList.contains('is-located'),false);assert.equal(located[0].scrolled,true);
+eventRecords=[];
+locateEventCards(null);
 
 // Two repeated local hours on DST fall-back must remain distinct buckets.
 applyEventTimezone('America/New_York',false);eventAllDates=false;$('#eventDate').value='2026-11-01';
@@ -327,11 +369,13 @@ const start=Date.parse('2026-11-01T04:00:00Z')/1000,end=Date.parse('2026-11-02T0
 eventTimelineData={date:'2026-11-01',timezone:'America/New_York',start,end,now:end+3600,total:2,buckets:Array.from({length:300},(_,i)=>({start:start+i*300,end:start+(i+1)*300,count:0}))};eventTimelineReadAt=now;
 assert.equal(eventTimelineBounds().end-eventTimelineBounds().start,25*3600);
 assert.equal(eventClock(start+3600),eventClock(start+7200));
-eventTimelineRange=eventTimelineRangeFor(23,24);$('#eventStartTime').value='01:55';$('#eventEndTime').value='01:05';
-query=eventFilterQuery();assert.equal(query.get('start'),'2026-11-01T05:55:00.000Z');assert.equal(query.get('end'),'2026-11-01T06:05:00.000Z');
+eventTimelineFocus=eventTimelineRangeFor(23,24);$('#eventStartTime').value='01:55';$('#eventEndTime').value='01:05';
+assert.throws(()=>eventFilterQuery(),/结束时间/);
+$('#eventStartTime').value='01:55';$('#eventEndTime').value='02:05';
+query=eventFilterQuery();assert.equal(query.get('start'),'2026-11-01T01:55:00');assert.equal(query.get('end'),'2026-11-01T02:05:00');
 
 // A slow older response cannot replace the newly selected date/page.
-applyEventTimezone('Asia/Shanghai',false);eventTimelineRange=null;$('#eventStartTime').value='';$('#eventEndTime').value='';
+applyEventTimezone('Asia/Shanghai',false);eventTimelineFocus=null;$('#eventStartTime').value='';$('#eventEndTime').value='';
 const normalApi=apiImpl;let releaseOld,oldReached;
 const oldReady=new Promise(resolve=>{oldReached=resolve});
 apiImpl=async (url,options)=>{
@@ -348,14 +392,14 @@ assert.equal(eventBusy,false);
 const timeTrack=$('#eventTimelineTrack'),beforeKey=calls.length;
 timeTrack.listeners.keydown({key:'ArrowDown',preventDefault(){}});
 assert.equal(calls.length,beforeKey);assert.equal(eventTimelineKeyboard,1);
-const originalSelect=selectEventTimeline;let selectedRange;
-selectEventTimeline=(first,last)=>{selectedRange=[first,last]};
+const originalLocate=locateEventTimeline;let selectedRange;
+locateEventTimeline=(first,last)=>{selectedRange=[first,last]};
 timeTrack.listeners.keydown({key:'Enter',preventDefault(){}});assert.deepEqual(selectedRange,[1,1]);
-// Pointer drag selects a time range only on release, never on every move.
+// Pointer drag locates a time range only on release, never on every move.
 timeTrack.listeners.pointerdown({button:0,clientY:100,pointerId:1,preventDefault(){}});
 timeTrack.listeners.pointermove({clientY:200,pointerId:1});assert.equal(calls.length,beforeKey);
 timeTrack.listeners.pointerup({clientY:200,pointerId:1});assert.ok(selectedRange[1]>selectedRange[0]);
-selectEventTimeline=originalSelect;
+locateEventTimeline=originalLocate;
 // Failed requests clear stale page navigation and expose a recoverable message.
 apiImpl=async (url,options)=>{if(url.startsWith('/api/events/page'))throw Error('test query failed');return normalApi(url,options)};
 await loadEvents();assert.equal(eventRecords,null);assert.equal($('#eventPreviousPage').disabled,true);assert.equal($('#eventNextPage').disabled,true);assert.match($('#eventFilterMessage').textContent,/test query failed/);
@@ -370,3 +414,75 @@ console.log('event timeline, date filters, cursor pages, DST and stale-query che
         env={**__import__("os").environ, "TZ": "UTC"},
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_event_titles_refresh_without_rebuilding_cards_or_applying_stale_results():
+    import shutil
+    import subprocess
+    import pytest
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is needed for title refresh checks')
+    poll = INDEX[INDEX.index('let eventDescriptionPolling='):INDEX.index('async function pollAll()')]
+    render = INDEX[INDEX.index('function eventAiStatus('):INDEX.index('let eventImageVersion=')]
+    harness = r'''
+import assert from 'node:assert/strict';
+let eventRecords=[{id:'one',ai_status:'pending',rule_name:'有人进入',ai_title:'有人进入'}],eventBusy=false,eventListVersion=1;
+const heading={textContent:''},status={textContent:''};
+const card={dataset:{eventId:'one'},querySelector:s=>s.includes('title')?heading:status};
+const nodes={'#events':{classList:{contains:()=>true}},'#eventRows':{innerHTML:''},'#eventImageDialog':{open:true,dataset:{eventId:'one'}},'#eventImageTitle':{textContent:''}};
+const $=s=>nodes[s],document={querySelectorAll:()=>[card]};
+const onvifEscape=v=>String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
+const eventImageUrl=()=>'/image',formatEventTimestamp=()=>'';
+let api=async()=>[{id:'one',ai_status:'done',ai_title:'一人在客厅走动'}];
+'''
+    checks = r'''
+renderEventRecords();assert.match(nodes['#eventRows'].innerHTML,/正在生成画面描述/);
+const original=nodes['#eventRows'].innerHTML;
+await pollEventDescriptions();
+assert.equal(heading.textContent,'一人在客厅走动');assert.equal(status.textContent,'');
+assert.equal(nodes['#eventRows'].innerHTML,original);assert.equal(nodes['#eventImageTitle'].textContent,heading.textContent);
+eventRecords[0].ai_status='pending';let release;
+api=()=>new Promise(resolve=>{release=resolve});const pending=pollEventDescriptions();
+eventListVersion++;eventRecords=[{id:'two',ai_status:'pending',ai_title:'其他事件'}];
+release([{id:'one',ai_status:'done',ai_title:'过期结果'}]);await pending;
+assert.equal(eventRecords[0].ai_title,'其他事件');
+eventRecords=[{id:'one',ai_title:'<img src=x onerror=alert(1)>',ai_status:'done'}];renderEventRecords();
+assert.match(nodes['#eventRows'].innerHTML,/&lt;img/);
+'''
+    result = subprocess.run([node,'--input-type=module','-'],input=harness+poll+render+checks,
+                            text=True,capture_output=True,timeout=10)
+    assert result.returncode == 0, result.stdout+result.stderr
+
+
+def test_large_model_settings_load_save_validate_and_reset_without_autosaving():
+    import shutil
+    import subprocess
+    import pytest
+    node=shutil.which('node')
+    if node is None:pytest.skip('Node.js needed for settings form checks')
+    assert 'data-system-section="systemSettingsLargeModel"' in INDEX
+    assert 'id="largeModelForm"' in INDEX
+    script=INDEX[INDEX.index('let largeModelSettings='):INDEX.index('async function loadSystem()')]
+    harness=r'''
+import assert from 'node:assert/strict';
+const nodes=new Map();const $=s=>{if(!nodes.has(s))nodes.set(s,{value:'',checked:false,disabled:false,textContent:'',dataset:{}});return nodes.get(s)};
+const controls=['#largeModelEnabled','#largeModelInterval','#largeModelPrompt','#largeModelSave','#largeModelResetPrompt'].map($);
+const document={querySelectorAll:()=>controls};
+function setSettingsMessage(id,text,error=false){$(id).textContent=text;$(id).dataset.error=String(error)}
+let config={enabled:true,min_interval_seconds:60,prompt:'描述清晰可见的内容',default_prompt:'默认提示词',status:{available:true,enabled:true}};
+let saved=[],fail=false;async function api(url,options){assert.equal(url,'/api/large-model');if(fail)throw Error('保存出错');if(options){saved.push(JSON.parse(options.body));config={...config,...saved.at(-1)}}return config}
+'''
+    checks=r'''
+await loadLargeModelSettings();assert.equal($('#largeModelInterval').value,'60');assert.equal($('#largeModelEnabled').checked,true);
+$('#largeModelEnabled').checked=false;$('#largeModelInterval').value='120';$('#largeModelPrompt').value='画面: 客观描述\n一个中文标题';
+await saveLargeModelSettings({preventDefault(){}});assert.deepEqual(saved[0],{enabled:false,min_interval_seconds:120,prompt:'画面: 客观描述\n一个中文标题'});
+assert.match($('#largeModelStatus').textContent,/已关闭/);assert.equal(controls.every(c=>!c.disabled),true);
+resetLargeModelPrompt();assert.equal($('#largeModelPrompt').value,'默认提示词');assert.equal(saved.length,1);
+$('#largeModelInterval').value='-1';await saveLargeModelSettings({preventDefault(){}});assert.equal(saved.length,1);
+$('#largeModelInterval').value='0';$('#largeModelPrompt').value='  ';await saveLargeModelSettings({preventDefault(){}});assert.equal(saved.length,1);
+$('#largeModelPrompt').value='保留编辑内容';fail=true;await saveLargeModelSettings({preventDefault(){}});
+assert.equal($('#largeModelPrompt').value,'保留编辑内容');assert.equal($('#largeModelMessage').dataset.error,'true');assert.equal($('#largeModelSave').disabled,false);
+'''
+    result=subprocess.run([node,'--input-type=module','-'],input=harness+script+checks,text=True,capture_output=True,timeout=10)
+    assert result.returncode==0,result.stdout+result.stderr

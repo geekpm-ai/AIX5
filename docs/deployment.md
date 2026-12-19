@@ -70,9 +70,47 @@ bash deploy/install-mediamtx.sh
 |---|---|
 | mono2d body | `/opt/tros/humble/lib/mono2d_body_detection/config/multitask_body_head_face_hand_kps_960x544.hbm` |
 
+事件图片的简短标题由开发板上的 InternVL3 1B 异步生成。默认模型目录为服务用户的
+`~/aix5-ai/vision_models/internvl3-1b/run`，其中应包含
+`vit_model_int16_VL3_1B_Instruct_X5.bin` 和
+`qwen2_5_q8_0_InternVL3_1B_Instruct.gguf`。事件截图会先保存并显示规则标题，VLM
+完成后回写 `ai_title`。事件页和图片弹窗会自动更新标题，CSV 导出包含该字段。
+任务以 `pending` / `processing` 状态保存在 SQLite，重启后继续；单次失败最多重试一次，
+最终失败保留规则标题并显示“画面描述暂不可用”。旧历史事件不会自动补跑。
+
+使用官方 `tros-humble-hobot-llamacpp` 的本地图片模式，图像模型使用 BPU，语言模型使用 CPU。
+一个后台任务串行执行，默认限制语言模型为 4 个线程并降低 CPU 调度优先级，输出完成即退出释放模型资源。
+人体检测循环不等待标题生成，但两者仍共享开发板 CPU、BPU 和内存；上线时应验证并行运行的延迟。
+描述仅依据画面，不将规则条件或模型类别文字拼入提示词，生成内容仍可能有误，不能取代原有事件规则。
+
+X5 需先用 `sudo srpi-config` 的 ION 配置选择 `320MB+640MB+640MB`（官方称为 1.6GB），
+重启后核对实际生效值。缺少模型或运行时时自动停用标题生成。
+在“系统设置 → 大模型设置”中修改启用开关、最小检测间隔和提示词，保存后立即应用并持久化。
+间隔默认 60 秒，范围 0–86400 秒，按全设备两次任务的开始时间计算（重试也遵守）；
+0 表示仅串行处理、不额外等待，期间新事件照常保存并排队。上次开始时间持久化，重启不会重置间隔。
+关闭时停止当前任务并暂停队列，重新开启后继续；关闭期间的新事件不进入大模型队列。
+提示词最多 4096 字，从下一次识别生效，所有事件统一使用此提示词，目标缺失事件不再使用隐藏的专用提示词。
+认证后的 `GET/PATCH /api/large-model` 提供配置读写，设置备份中包含 `settings.large_model`。
+
+环境变量 `AIX5_EVENT_VLM_ENABLED=0` 可在运维层强制关闭，界面会显示环境限制。
+`AIX5_INTERNVL3_DIR`、`AIX5_INTERNVL3_RUN_DIR`、`AIX5_INTERNVL3_TIMEOUT`（默认 90 秒）、
+`AIX5_INTERNVL3_THREADS`（默认 4）分别覆盖模型目录、运行目录、超时和线程数。提示词以设备保存的设置为准。
+`/api/system/status` 的 `system.event_description` 提供启用状态、当前任务、耗时及最近错误。
+
 当前室内安防使用 TROS `mono2d_body_detection`。官方节点输出人体、人头、人脸、人手框、17 点人体关键点和 MOT 跟踪 ID；AIX5 通过本地桥接把结果转换为预览、规则和事件截图使用的统一检测结构。开发板需要安装 `/opt/tros/humble`、`mono2d_body_detection` 节点和对应 HBM 模型。仓库不包含模型权重或 RDK SDK。
 
-预览画面会分别渲染四类人体相关框；人体框叠加 17 点关键点骨架和跟踪 ID。事件截图按当前规则的目标类别保留对应框，规则与 AI 显示均不再暴露 COCO 其他类别。
+使用普通登录用户运行服务时，必须执行 `sudo loginctl enable-linger <服务用户>`。
+安装脚本会自动设置。logind 默认 `RemoveIPC=yes`，最后一个 SSH 会话退出时可能清理该用户的
+POSIX 共享内存，使 FastDDS 结果传输中断，表现为视频继续播放但检测框消失。
+启用 linger 保留该服务用户的运行环境，无需修改全局 IPC 清理策略。部署验证须包含退出全部 SSH
+会话后从 HTTP 接口连续观察推理计数，并检查 `loginctl show-user <服务用户> -p Linger` 为 `yes`。
+
+人体桥接同时监测检测进程、结果连接和结果流；无结果持续到推理超时时自动重建唯一的共享检测进程。
+单帧超过 2 秒未返回时改用该通道最新帧重试，使用新帧标识隔离迟到结果；总等待仍受 10 秒保护。
+单路偶发丢帧而其他通道仍有结果时不会触发全局重启。`/api/system/status` 的 `system.body_detection`
+包含子进程 PID、结果数、结果间隔和恢复次数。诊断日志为数据目录 `body-runtime.log`，最大 2 MB，保留两份轮转备份。
+
+预览画面会分别渲染四类人体相关框；人体框叠加 17 点关键点骨架和跟踪 ID。事件 JPEG 保持干净，事件页面根据事件元数据在图片外部渲染当前规则目标类别对应的框，规则与 AI 显示均不再暴露 COCO 其他类别。
 
 ## 4. 首次运行
 

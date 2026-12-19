@@ -140,6 +140,28 @@ async def test_preview_finishing_after_invalidation_cannot_restore_old_frame(
     assert manager.frame_queues["c"].empty()
 
 
+async def test_body_model_snapshot_is_encoded_on_demand():
+    """Hardware NV12 cameras encode a JPEG only when a snapshot is requested."""
+    manager = capture.HardwareManager()
+    manager.cameras["c"] = camera(model_id="body")
+    manager.generations["c"] = 0
+    manager.frame_queues["c"] = asyncio.Queue(maxsize=1)
+    nv12 = np.full((24, 16), 128, np.uint8)
+
+    await manager.on_frame(manager.cameras["c"], None, None, nv12=nv12)
+    await asyncio.wait_for(manager.analysis_tasks["c"], 2)
+
+    # The body model must not pay for a background JPEG on every camera.
+    assert "c" not in manager.frames
+    assert not manager.preview_tasks.get("c")
+    # The bridge still receives the untouched NV12 frame.
+    queued, jpg, generation = manager.frame_queues["c"].get_nowait()
+    assert queued is nv12 and jpg is None and generation == 0
+
+    assert manager.snapshot("c").startswith(b"\xff\xd8")
+    assert manager.snapshot("missing") is None
+
+
 def test_ffmpeg_errors_redact_rtsp_credentials():
     assert "secret" not in capture.safe_error(
         "failed rtsp://admin:secret@192.168.1.2/live"

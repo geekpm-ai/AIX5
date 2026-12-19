@@ -13,6 +13,9 @@ import asyncio
 import ctypes
 import json
 import math
+import logging
+from logging.handlers import RotatingFileHandler
+import shlex
 import os
 import re
 import socket
@@ -34,6 +37,7 @@ _HEADER = struct.Struct("!II")
 _LENGTH = struct.Struct("!I")
 _PACKET_META = struct.Struct("!HI")
 BODY_RESULT_TIMEOUT = float(os.getenv("AIX5_BODY_RESULT_TIMEOUT", "10"))
+BODY_SAMPLE_TIMEOUT = min(BODY_RESULT_TIMEOUT, float(os.getenv("AIX5_BODY_SAMPLE_TIMEOUT", "2")))
 _BODY_PREPROCESS_EXECUTOR = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="aix5-body-preprocess"
 )
@@ -249,11 +253,11 @@ class PerCameraTracker:
                 if track["missed"] > self.max_missed:
                     del self._tracks[track_id]
 
-        active = [
-            (track_id, track["bbox"])
-            for track_id, track in self._tracks.items()
-            if track["missed"] <= self.max_missed
-        ]
+        # Parts must attach to a body detected in this exact frame. Retained
+        # tracks are only for recovering a body after a short detector gap;
+        # allowing a head/face/hand to use one of those stale tracks can make
+        # two visible people appear to share one ID in the overlay.
+        active = list(current)
         for item in detections:
             if item["label"] == "body":
                 continue
@@ -278,6 +282,21 @@ class PerCameraTracker:
                 )[0]
             else:
                 item["track_id"] = 0
+
+        # Keep an explicit per-frame uniqueness invariant for body IDs. The
+        # normal assignment above already guarantees this, but the guard
+        # protects the UI if a future detector adapter supplies duplicate
+        # track records or mutates a detection after matching.
+        seen_body_ids = set()
+        for body in bodies:
+            track_id = int(body.get("track_id", 0))
+            if track_id > 0 and track_id not in seen_body_ids:
+                seen_body_ids.add(track_id)
+                continue
+            replacement = self.next_id
+            self.next_id += 1
+            body["track_id"] = replacement
+            self._tracks[replacement] = {"bbox": list(body["bbox"]), "missed": 0}
         return detections
 
 
@@ -516,6 +535,14 @@ class BodyInferenceBridge:
         self.camera_id = camera_id
         self.model = model
         self.process = None
+        self.detector = None
+        self._log_tasks = []
+        self._log_handler = None
+        self._failure_reason = None
+        self._last_result_at = None
+        self.results_received = 0
+        self.sample_retries = 0
+        self._close_lock = asyncio.Lock()
         self.reader = None
         self.writer = None
         self.sequence = {}
@@ -528,51 +555,100 @@ class BodyInferenceBridge:
         self._closed = False
 
     def is_alive(self) -> bool:
-        """Return whether both the shell bridge and its socket are usable."""
-
         return bool(
-            not self._closed
-            and self.process is not None
-            and self.process.returncode is None
-            and self.writer is not None
-            and not self.writer.is_closing()
+            not self._closed and not self._failure_reason
+            and self.process is not None and self.process.returncode is None
+            and self.detector is not None and self.detector.returncode is None
+            and self.writer is not None and not self.writer.is_closing()
+            and self._reader_task is not None and not self._reader_task.done()
         )
+
+    def snapshot(self):
+        return {"alive": self.is_alive(), "error": self._failure_reason,
+                "bridge_pid": self.process.pid if self.process else None,
+                "detector_pid": self.detector.pid if self.detector else None,
+                "results_received": self.results_received,
+                "sample_retries": self.sample_retries,
+                "last_result_age_ms": round((time.monotonic() - self._last_result_at) * 1000)
+                    if self._last_result_at is not None else None}
+
+    def _fail(self, reason):
+        self._failure_reason = reason
+        for waiter in list(self._waiters.values()):
+            if not waiter.done():
+                waiter.set_exception(RuntimeError(reason))
+        self._waiters.clear()
+
+    def _request_timed_out(self, frame_id, started):
+        self._waiters.pop(frame_id, None)
+        # A single best-effort sample may be lost. Restart the shared pair
+        # only if no valid detector result arrived throughout this request.
+        if self._last_result_at is None or self._last_result_at <= started:
+            self._fail("人体检测结果流中断，正在重建检测进程")
+
+    async def _drain_log(self, stream, source):
+        while line := await stream.readline():
+            text = line.decode("utf-8", "replace").rstrip()
+            if text.startswith(("publish index=", "result index=")) and not any(x in text for x in ("unmapped", "invalid")):
+                continue
+            if self._log_handler:
+                self._log_handler.emit(logging.LogRecord(
+                    "aix5.body", logging.INFO, __file__, 0,
+                    "%s: %s", (source, text[:4096]), None))
 
     async def start(self):
-        native = str(Path(__file__).resolve().parent.parent / "native/rdk_body_bridge")
-        command = (
-            "export RMW_IMPLEMENTATION=rmw_fastrtps_cpp; "
-            "export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/tros/humble/lib/hobot_shm/config/shm_fastdds.xml; "
-            "export RMW_FASTRTPS_USE_QOS_FROM_XML=1; "
-            "export ROS_DISABLE_LOANED_MESSAGES=0; "
-            "source /opt/tros/humble/setup.bash; "
-            f"ros2 run mono2d_body_detection mono2d_body_detection "
-            f"--ros-args -r __node:=aix5_body_shared -p is_shared_mem_sub:=1 "
-            f"-p sharedmem_img_topic_name:=/aix5/body/shared/image "
-            f"-p model_file_name:={__import__('shlex').quote(self.model)} "
-            f"-p ai_msg_pub_topic_name:=/aix5/body/shared/out -p track_mode:=0 -p model_type:=0 "
-            f">/tmp/aix5-body-detector.log 2>&1 & detector=$!; "
-            f"trap 'kill $detector 2>/dev/null || true' EXIT; "
-            f"{__import__('shlex').quote(native)} 2>/home/emouse/data/native-body.log; rc=$?; exit $rc"
-        )
+        root = Path(__file__).resolve().parent.parent
+        log_dir = Path(os.getenv("AIX5_DATA_DIR", "./data"))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        self._log_handler = RotatingFileHandler(log_dir / "body-runtime.log", maxBytes=2*1024*1024, backupCount=2)
+        self._log_handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+        env = {**os.environ, "RMW_IMPLEMENTATION": "rmw_fastrtps_cpp",
+               "FASTRTPS_DEFAULT_PROFILES_FILE": "/opt/tros/humble/lib/hobot_shm/config/shm_fastdds.xml",
+               "RMW_FASTRTPS_USE_QOS_FROM_XML": "1", "ROS_DISABLE_LOANED_MESSAGES": "0"}
+        setup = "source /opt/tros/humble/setup.bash && exec "
+        detector_args = [
+            "/opt/tros/humble/lib/mono2d_body_detection/mono2d_body_detection", "--ros-args",
+            "-r", "__node:=aix5_body_shared", "-p", "is_shared_mem_sub:=1",
+            "-p", "sharedmem_img_topic_name:=/aix5/body/shared/image",
+            "-p", f"model_file_name:={self.model}",
+            "-p", "ai_msg_pub_topic_name:=/aix5/body/shared/out",
+            "-p", "track_mode:=0", "-p", "model_type:=0", "--log-level", "warn",
+        ]
         try:
+            # Own both actual executables. A ros2 launcher/shell remaining
+            # alive is not evidence that its detector child is healthy.
+            self.detector = await asyncio.create_subprocess_exec(
+                "bash", "-c", setup + shlex.join(detector_args), env=env,
+                start_new_session=True, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            self._log_tasks.append(asyncio.create_task(self._drain_log(self.detector.stdout, "detector")))
             self.process = await asyncio.create_subprocess_exec(
-                "bash", "-lc", command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
-            )
-            line = await asyncio.wait_for(self.process.stdout.readline(), 60)
-            if not line.startswith(b"READY "):
-                raise RuntimeError("人体检测桥接进程启动失败")
-            port = int(line.split()[1])
+                "bash", "-c", setup + shlex.quote(str(root / "native/rdk_body_bridge")), env=env,
+                start_new_session=True, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            self._log_tasks.append(asyncio.create_task(self._drain_log(self.process.stderr, "bridge")))
+            async def ready():
+                while True:
+                    if self.detector.returncode is not None:
+                        raise RuntimeError("人体检测进程启动失败，请查看 body-runtime.log")
+                    try:
+                        line = await asyncio.wait_for(self.process.stdout.readline(), 0.5)
+                    except asyncio.TimeoutError:
+                        continue
+                    if not line:
+                        raise RuntimeError("人体检测桥接进程启动失败")
+                    if line.startswith(b"READY "):
+                        return int(line.split()[1])
+            port = await asyncio.wait_for(ready(), 60)
+            self._log_tasks.append(asyncio.create_task(self._drain_log(self.process.stdout, "bridge")))
             self.reader, self.writer = await asyncio.wait_for(asyncio.open_connection("127.0.0.1", port), 10)
             self._closed = False
+            self._failure_reason = None
+            self._last_result_at = time.monotonic()
             self._reader_task = asyncio.create_task(self._read_results())
         except BaseException:
             await self.close()
             raise
 
     async def _read_results(self):
-        """Read every ROS result and deliver it by its exact frame identity."""
-
         try:
             while self.reader is not None:
                 header = await self.reader.readexactly(_LENGTH.size)
@@ -584,27 +660,21 @@ class BodyInferenceBridge:
                 if not frame_id:
                     continue
                 waiter = self._waiters.pop(frame_id, None)
+                if result.get("error"):
+                    if waiter is not None and not waiter.done():
+                        waiter.set_exception(RuntimeError(result["error"]))
+                    continue
+                self._last_result_at = time.monotonic()
+                self.results_received += 1
                 if waiter is not None and not waiter.done():
                     waiter.set_result(result)
-                else:
-                    # Keep late results briefly so a reader scheduling delay
-                    # cannot turn a valid result into a false timeout.
-                    self._pending[frame_id] = result
-                    if len(self._pending) > 128:
-                        self._pending.pop(next(iter(self._pending)))
-        except (asyncio.CancelledError, asyncio.IncompleteReadError):
-            if not self._closed:
-                error = RuntimeError("人体检测结果通道已断开")
-                for waiter in list(self._waiters.values()):
-                    if not waiter.done():
-                        waiter.set_exception(error)
-                self._waiters.clear()
+                # Expired results belong to a past sequence and must not be
+                # attached to another camera or retained indefinitely.
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             if not self._closed:
-                for waiter in list(self._waiters.values()):
-                    if not waiter.done():
-                        waiter.set_exception(exc)
-                self._waiters.clear()
+                self._fail("人体检测结果通道异常: " + (str(exc) or type(exc).__name__))
 
     async def infer(self, bgr: np.ndarray, source_id: str, jpeg: bytes | None = None) -> dict:
         started = time.monotonic()
@@ -646,7 +716,7 @@ class BodyInferenceBridge:
                 result = await asyncio.wait_for(waiter, BODY_RESULT_TIMEOUT)
                 wait_ms = (time.monotonic() - wait_started) * 1000
             except asyncio.TimeoutError as exc:
-                self._waiters.pop(frame_id, None)
+                self._request_timed_out(frame_id, started)
                 raise TimeoutError(f"人体检测推理超时 frame_id={frame_id}") from exc
         else:
             send_ms = 0.0
@@ -675,33 +745,48 @@ class BodyInferenceBridge:
         height = nv12.shape[0] * 2 // 3
         width = nv12.shape[1]
         started = time.monotonic()
-        sequence = self.sequence.get(source_id, 0) + 1
-        self.sequence[source_id] = sequence
-        frame_id = _frame_id(source_id, sequence)
-        source_height = height
-        source_width = width
-        loop = asyncio.get_running_loop()
-        # The native bridge reads this camera's latest capture ring directly;
-        # Python sends only a control packet and never copies the NV12 payload.
-        prepared = b""
+        source_height, source_width = height, width
+        target_height, target_width = height, width
         preprocess_ms = 0.0
-        target_height = source_height
-        target_width = source_width
-        payload = _encode_packet(source_id, sequence, struct.pack("!II", os.getpid(), native_fd), encoding=4)
-        waiter = loop.create_future()
-        self._waiters[frame_id] = waiter
-        send_started = time.monotonic()
-        try:
-            async with self._write_lock:
-                self.writer.write(struct.pack("!I", len(payload)) + payload)
-                await self.writer.drain()
-            send_ms = (time.monotonic() - send_started) * 1000
-            wait_started = time.monotonic()
-            result = await asyncio.wait_for(waiter, BODY_RESULT_TIMEOUT)
-            wait_ms = (time.monotonic() - wait_started) * 1000
-        except asyncio.TimeoutError as exc:
-            self._waiters.pop(frame_id, None)
-            raise TimeoutError(f"人体检测推理超时 frame_id={frame_id}") from exc
+        send_ms = 0.0
+        loop = asyncio.get_running_loop()
+        deadline = started + BODY_RESULT_TIMEOUT
+        frame_id = ""
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._request_timed_out(frame_id, started)
+                raise TimeoutError(f"人体检测推理超时 frame_id={frame_id}")
+            sequence = self.sequence.get(source_id, 0) + 1
+            self.sequence[source_id] = sequence
+            frame_id = _frame_id(source_id, sequence)
+            payload = _encode_packet(source_id, sequence, struct.pack("!II", os.getpid(), native_fd), encoding=4)
+            waiter = loop.create_future()
+            self._waiters[frame_id] = waiter
+            send_started = time.monotonic()
+            try:
+                async with self._write_lock:
+                    self.writer.write(struct.pack("!I", len(payload)) + payload)
+                    # Control packets are tiny. Keep drain's fast path inline;
+                    # scheduling another task here adds a full event-loop turn
+                    # under concurrent WebRTC load before waiting for results.
+                    await self.writer.drain()
+                send_ms += (time.monotonic() - send_started) * 1000
+                remaining = deadline - time.monotonic()
+                result = await asyncio.wait_for(waiter, min(BODY_SAMPLE_TIMEOUT, max(0, remaining)))
+                break
+            except asyncio.TimeoutError:
+                # SensorDataQoS intentionally drops individual samples under
+                # load. Retry using the latest capture slot with a NEW frame
+                # identity instead of holding this camera for ten seconds.
+                self.sample_retries += 1
+                if not self.is_alive():
+                    raise RuntimeError(self._failure_reason or "人体检测进程已退出")
+            finally:
+                self._waiters.pop(frame_id, None)
+                if not waiter.done():
+                    waiter.cancel()
+        wait_ms = (time.monotonic() - started) * 1000 - send_ms
         result["latency_ms"] = (time.monotonic() - started) * 1000
         result["preprocess_ms"] = round(preprocess_ms, 2)
         result["send_ms"] = round(send_ms, 2)
@@ -712,30 +797,48 @@ class BodyInferenceBridge:
         return result
 
     async def close(self):
-        self._closed = True
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-            await asyncio.gather(self._reader_task, return_exceptions=True)
-            self._reader_task = None
-        for waiter in list(self._waiters.values()):
-            if not waiter.done():
-                waiter.set_exception(RuntimeError("人体检测桥接进程已关闭"))
-        self._waiters.clear()
-        self._pending.clear()
-        self._trackers.clear()
-        for scaler in self._scalers.values():
-            scaler.close()
-        self._scalers.clear()
-        if self.writer is not None:
-            self.writer.close()
-            await self.writer.wait_closed()
-        if self.process is not None:
-            try:
-                await asyncio.wait_for(self.process.wait(), 8)
-            except asyncio.TimeoutError:
-                self.process.kill()
-                await self.process.wait()
-        self.writer = self.reader = self.process = None
+        async with self._close_lock:
+            self._closed = True
+            self._fail("人体检测桥接进程已关闭")
+            if self._reader_task is not None:
+                self._reader_task.cancel()
+                await asyncio.gather(self._reader_task, return_exceptions=True)
+                self._reader_task = None
+            if self.writer is not None:
+                self.writer.close()
+                try:
+                    await asyncio.wait_for(self.writer.wait_closed(), 2)
+                except (OSError, asyncio.TimeoutError):
+                    pass
+            processes = [p for p in (self.process, self.detector) if p is not None]
+            for process in processes:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            async def reap(process):
+                try:
+                    await asyncio.wait_for(process.wait(), 3)
+                except asyncio.TimeoutError:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+            await asyncio.gather(*(reap(p) for p in processes))
+            for task in self._log_tasks:
+                task.cancel()
+            await asyncio.gather(*self._log_tasks, return_exceptions=True)
+            self._log_tasks.clear()
+            if self._log_handler:
+                self._log_handler.close()
+                self._log_handler = None
+            self._pending.clear()
+            self._trackers.clear()
+            for scaler in self._scalers.values():
+                scaler.close()
+            self._scalers.clear()
+            self.writer = self.reader = self.process = self.detector = None
 
 
 if __name__ == "__main__":

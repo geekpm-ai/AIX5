@@ -107,6 +107,13 @@ fi
 [[ $(id -u) == 0 ]] || fail 'Installation requires root. Run with sudo and set AIX5_SERVICE_USER if needed.'
 [[ $(uname -s) == Linux ]] || fail 'Installation requires Linux with systemd. Use --dry-run on other systems.'
 command -v systemctl >/dev/null 2>&1 || fail 'systemctl is required.'
+# FastDDS and capture rings are POSIX shared-memory objects owned by this
+# account. logind's default RemoveIPC=yes deletes them on the last SSH
+# logout for regular users, even while a system service is still running.
+# Keep this account's runtime alive without changing the global IPC policy.
+if command -v loginctl >/dev/null 2>&1 && systemctl is-active --quiet systemd-logind; then
+  loginctl enable-linger "$run_user"
+fi
 [[ ! -L "$data_dir" ]] || fail 'AIX5_DATA_DIR must not be a symbolic link.'
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT

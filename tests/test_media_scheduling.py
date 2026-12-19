@@ -120,3 +120,20 @@ async def test_already_exited_child_drains_paused_pipe_to_eof():
         assert proc.stdout.at_eof()
     finally:
         await terminate_process(proc, timeout=0.5)
+
+
+async def test_slow_packet_yields_before_reaching_packet_batch_limit():
+    import asyncio,time
+    from aix5_ai.media_scheduling import install_rtp_fairness
+    sent=[]
+    class Transport:
+        async def _send_rtp(self,data):
+            time.sleep(.004)
+            sent.append(data)
+    install_rtp_fairness(Transport)
+    ran=[]
+    async def result_callback():ran.append(True)
+    task=asyncio.create_task(result_callback())
+    await Transport()._send_rtp(b'frame')
+    assert ran and sent==[b'frame']
+    await task

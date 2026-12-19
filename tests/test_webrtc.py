@@ -1,4 +1,5 @@
 import asyncio
+import fractions
 import struct
 
 import numpy as np
@@ -207,6 +208,86 @@ async def test_native_encoder_retries_cold_boot_eof_before_reporting_error(monke
     assert packets and packets[0][0] == b"\x00"
     assert camera["encode_backend"] == "hardware"
     assert camera.get("encode_error") is None
+
+
+async def test_slow_viewer_drops_frames_instead_of_being_disconnected(monkeypatch):
+    """A stalled viewer keeps its connection and resumes at the next IDR."""
+    camera = {"id": "c"}
+    native_manager = type("NativeManager", (), {"cameras": {"c": camera}})()
+    monkeypatch.setattr(webrtc, "manager", native_manager)
+    pipeline = webrtc.VideoPipeline("c", "grid")
+
+    class Client:
+        def __init__(self):
+            self.queue = asyncio.Queue(maxsize=2)
+            self.stopped = False
+
+        def stop(self):
+            self.stopped = True
+
+    client = Client()
+    pipeline.clients = {client}
+    time_base = fractions.Fraction(1, 90000)
+    pipeline.broadcast((b"one", 0, time_base))
+    pipeline.broadcast((b"two", 1, time_base))
+    pipeline.broadcast((b"three", 2, time_base))
+
+    assert client.stopped is False
+    assert client.queue.empty()
+    assert camera["video_dropped_frames"] == 1
+
+    pipeline.broadcast((b"four", 3, time_base))
+    assert client.queue.get_nowait()[0] == b"four"
+
+
+async def test_encoder_bitrate_follows_what_viewers_can_receive(monkeypatch):
+    """Sustained backlog lowers the encoder bitrate; a quiet period raises it."""
+    camera = {"id": "c", "source_fps": 20, "width": 1920, "height": 1080}
+    native_manager = type(
+        "NativeManager",
+        (),
+        {"cameras": {"c": camera}, "preview_resolution": "1920x1080"},
+    )()
+    monkeypatch.setattr(webrtc, "manager", native_manager)
+    pipeline = webrtc.VideoPipeline("c", "grid")
+
+    class Client:
+        def __init__(self):
+            self.queue = asyncio.Queue(maxsize=4)
+            self.dropped = 0
+
+    client = Client()
+    pipeline.clients = {client}
+    packet = (b"frame", 0, fractions.Fraction(1, 90000))
+
+    # A viewer that never drains fills the queue and reports pressure. One
+    # busy window is not enough; sustained backlog steps the rate down.
+    for _ in range(6):
+        pipeline.broadcast(packet)
+    pipeline._last_adapt -= webrtc.ADAPT_INTERVAL
+    pipeline._adapt_bitrate(2)
+    assert pipeline.encoder_bitrate is None
+    pipeline._last_adapt -= webrtc.ADAPT_INTERVAL
+    pipeline._adapt_bitrate(2)
+    assert pipeline.encoder_bitrate == 3_000_000 and pipeline._restart_encoder is True
+
+    # No pressure for a while lets the bitrate climb back toward the ceiling.
+    pipeline._restart_encoder = False
+    pipeline._pressure = 0
+    pipeline._pressure_windows = 0
+    pipeline._quiet_since -= webrtc.RECOVER_AFTER + 1
+    pipeline._last_adapt -= webrtc.ADAPT_INTERVAL
+    pipeline._adapt_bitrate(0)
+    assert pipeline.encoder_bitrate == 3_750_000
+
+    # The floor keeps a usable picture even with a permanently slow viewer.
+    pipeline.encoder_bitrate = webrtc.MIN_ENCODER_BITRATE
+    pipeline._pressure = 4
+    pipeline._pressure_windows = webrtc.ADAPT_SUSTAIN_WINDOWS
+    pipeline._quiet_since = 0
+    pipeline._last_adapt -= webrtc.ADAPT_INTERVAL
+    pipeline._adapt_bitrate(2)
+    assert pipeline.encoder_bitrate == webrtc.MIN_ENCODER_BITRATE
 
 
 async def test_native_pipeline_retries_transient_vpu_startup_failure(monkeypatch):

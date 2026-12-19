@@ -34,7 +34,20 @@ log = logging.getLogger("aix5.webrtc")
 peer_connections: set[RTCPeerConnection] = set()
 peer_camera: dict[RTCPeerConnection, str] = {}
 peer_created: dict[RTCPeerConnection, float] = {}
+peer_tracks: dict[RTCPeerConnection, "EncodedCameraTrack"] = {}
 MAX_PEERS_PER_CAMERA = 2
+# Every viewer packetizes and encrypts on the event loop, so the cost of a
+# stream is its bitrate, not its frame rate: a CBR encoder produces the same
+# packets per second at 20 FPS or 8 FPS. The encoder therefore adapts its
+# target bitrate to what the viewers can actually receive.
+MIN_ENCODER_BITRATE = 600_000
+ADAPT_INTERVAL = 5.0
+ADAPT_STEP_DOWN = 0.75
+ADAPT_STEP_UP = 1.25
+# Restarting the encoder interrupts every viewer, so only react to sustained
+# backlog and back off before trying a higher rate again.
+ADAPT_SUSTAIN_WINDOWS = 2
+RECOVER_AFTER = 300.0
 peer_lock = asyncio.Lock()
 peer_timers = {}
 peer_closing = {}
@@ -179,6 +192,74 @@ class VideoPipeline:
         self.task = None
         self.force_keyframe = True
         self.epoch = time.monotonic()
+        self.encoder_fps = None
+        self.encoder_bitrate = None
+        self._pressure = 0
+        self._pressure_windows = 0
+        self._recover_after = RECOVER_AFTER
+        self._last_adapt = time.monotonic()
+        self._quiet_since = time.monotonic()
+        self._restart_encoder = False
+
+    def _source_fps(self):
+        camera = manager.cameras.get(self.camera_id, {})
+        return max(1, round(camera.get("source_fps") or camera.get("decode_fps") or 20))
+
+    def _default_bitrate(self, width):
+        return 4_000_000 if width >= 1920 else 1_500_000
+
+    def _adapt_bitrate(self, pressure):
+        """Match the encoder bitrate to what the viewers can actually receive.
+
+        Every viewer packetizes and encrypts on the Python event loop, so the
+        load of a stream is its packet rate. A viewer that cannot keep up
+        therefore needs a lower bitrate, not a lower frame rate: rate control
+        holds the same bitrate at any frame rate.
+        """
+        now = time.monotonic()
+        if pressure:
+            self._pressure += pressure
+            self._quiet_since = now
+        if now - self._last_adapt < ADAPT_INTERVAL:
+            return
+        self._last_adapt = now
+        camera = manager.cameras.get(self.camera_id, {})
+        dimensions = (
+            manager.preview_resolution
+            if self.mode == "grid"
+            else str(camera.get("width", 1920)) + "x" + str(camera.get("height", 1080))
+        )
+        ceiling = self._default_bitrate(int(dimensions.split("x")[0]))
+        current = self.encoder_bitrate or ceiling
+        self._pressure_windows = self._pressure_windows + 1 if self._pressure else 0
+        self._pressure = 0
+        if (
+            self._pressure_windows >= ADAPT_SUSTAIN_WINDOWS
+            and current > MIN_ENCODER_BITRATE
+        ):
+            self.encoder_bitrate = max(
+                MIN_ENCODER_BITRATE, int(current * ADAPT_STEP_DOWN)
+            )
+            self._restart_encoder = True
+            self._pressure_windows = 0
+        elif (
+            not self._pressure_windows
+            and current < ceiling
+            and now - self._quiet_since > self._recover_after
+        ):
+            self.encoder_bitrate = min(ceiling, int(current * ADAPT_STEP_UP))
+            self._restart_encoder = True
+            # A rate that immediately overloads again waits twice as long next
+            # time, so two viewers do not cause a restart every few minutes.
+            self._recover_after = min(self._recover_after * 2, 3600.0)
+        if self._restart_encoder:
+            log.info(
+                "camera=%s mode=%s encoder bitrate %d -> %d",
+                self.camera_id,
+                self.mode,
+                current,
+                self.encoder_bitrate,
+            )
 
     def subscribe(self, client):
         self.clients.add(client)
@@ -277,14 +358,30 @@ class VideoPipeline:
                 video_pipelines.pop(key, None)
 
     def broadcast(self, packet_data):
+        camera = manager.cameras.get(self.camera_id)
+        pressure = 0
         for client in list(self.clients):
-            if client.queue.full():
-                client.stop()
-                if client.queue.full():
-                    client.queue.get_nowait()
-                client.queue.put_nowait(RuntimeError("播放接收过慢，请重新连接"))
+            queue = client.queue
+            if queue.full():
+                # A slow viewer must not tear down its connection: the shared
+                # encoder keeps producing for everyone else, and the viewer
+                # resumes at the encoder's next IDR within about a second.
+                # Disconnecting here turned a brief loop stall into a visible
+                # reconnect cycle.
+                while not queue.empty():
+                    queue.get_nowait()
+                client.dropped = getattr(client, "dropped", 0) + 1
+                pressure += 2
+                if camera is not None:
+                    camera["video_dropped_frames"] = (
+                        camera.get("video_dropped_frames", 0) + 1
+                    )
                 continue
-            client.queue.put_nowait(packet_data)
+            if queue.qsize() * 2 >= queue.maxsize:
+                # A backlog means the sender already lags the encoder.
+                pressure += 1
+            queue.put_nowait(packet_data)
+        return pressure
 
     async def run_native(self, binary):
         """Keep trying the VPU process during the board's boot warm-up.
@@ -361,15 +458,15 @@ class VideoPipeline:
                 else str(camera["width"]) + "x" + str(camera["height"])
             )
             width, height = map(int, dimensions.split("x"))
-            fps = max(
-                1, round(camera.get("source_fps") or camera.get("decode_fps") or 20)
-            )
+            fps = self._source_fps()
+            bitrate = self.encoder_bitrate or self._default_bitrate(width)
             proc = await asyncio.create_subprocess_exec(
                 str(binary),
                 str(fd),
                 str(width),
                 str(height),
                 str(fps),
+                str(bitrate),
                 pass_fds=(fd,),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -410,15 +507,18 @@ class VideoPipeline:
                         camera.get("video_encoded_frames", 0) + 1
                     )
                     camera["video_encode_ms"] = None
-                    self.broadcast(
+                    self._restart_encoder = False
+                    pressure = self.broadcast(
                         (
                             payload,
                             max(1, int((started - self.epoch) * 90000)) + pts,
                             fractions.Fraction(1, 90000),
                         )
                     )
+                    self._adapt_bitrate(pressure)
                     if (
-                        manager.preview_resolution != resolution
+                        self._restart_encoder
+                        or manager.preview_resolution != resolution
                         or camera.get("_native_fd") != fd
                     ):
                         break
@@ -454,9 +554,13 @@ class EncodedCameraTrack(VideoStreamTrack):
         self.camera_id = camera_id
         self.mode = mode
         self.pipeline = None
-        self.queue = asyncio.Queue(maxsize=40)
+        self.queue = asyncio.Queue(maxsize=12)
         self.data_channel = None
         self.last_meta = ""
+        # Per-viewer counters make a stalled or hidden tab visible in
+        # /api/system/status instead of only showing up as picture stutter.
+        self.frames_out = 0
+        self.dropped = 0
 
     async def recv(self):
         from av import Packet
@@ -480,6 +584,7 @@ class EncodedCameraTrack(VideoStreamTrack):
         if isinstance(data, Exception):
             raise data
         payload, pts, time_base = data
+        self.frames_out += 1
         if self.data_channel and self.data_channel.readyState == "open":
             camera = manager.cameras.get(self.camera_id, {})
             meta = camera.get(
@@ -529,6 +634,7 @@ async def _drop(pc):
         peer_connections.discard(pc)
         peer_camera.pop(pc, None)
         peer_created.pop(pc, None)
+        peer_tracks.pop(pc, None)
 
 
 class PeerLimitError(RuntimeError):
@@ -593,6 +699,7 @@ async def create_offer_answer(camera_id, offer_sdp, offer_type, mode="grid"):
 
     try:
         track = EncodedCameraTrack(camera_id, mode=mode)
+        peer_tracks[pc] = track
         sender = pc.addTrack(track)
         # Older clients may offer video only; attach audio only when negotiated.
         audio_media = [

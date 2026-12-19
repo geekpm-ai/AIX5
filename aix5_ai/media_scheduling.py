@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import functools
 
-RTP_YIELD_PACKETS = 32
+RTP_YIELD_PACKETS = 8
+RTP_YIELD_SECONDS = 0.002
 
 
 def install_rtp_fairness(transport_class=None):
@@ -25,11 +26,17 @@ def install_rtp_fairness(transport_class=None):
 
     @functools.wraps(original)
     async def send(self, data):
+        loop = asyncio.get_running_loop()
+        started = getattr(self, "_aix5_rtp_batch_started", None)
+        if started is None:
+            started = loop.time()
+            self._aix5_rtp_batch_started = started
         result = await original(self, data)
         count = getattr(self, "_aix5_rtp_batch_count", 0) + 1
-        if count >= RTP_YIELD_PACKETS:
+        if count >= RTP_YIELD_PACKETS or loop.time() - started >= RTP_YIELD_SECONDS:
             self._aix5_rtp_batch_count = 0
             await asyncio.sleep(0)
+            self._aix5_rtp_batch_started = loop.time()
         else:
             self._aix5_rtp_batch_count = count
         return result

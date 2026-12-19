@@ -17,6 +17,7 @@ from aix5_ai.store import Store
 
 @pytest.fixture
 async def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("AIX5_EVENT_VLM_ENABLED", "0")
     # API unit tests may run on the live board: never bind its discovery/RTSP
     # ports or start external services.
     monkeypatch.setattr(main.onvif_gateway, "start_discovery", AsyncMock())
@@ -416,10 +417,10 @@ async def test_rule_event_saves_boxes_on_inference_frame_without_changing_previe
     image = Path(event["image_path"]).read_bytes()
     decoded = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR)
     assert decoded.shape == frame.shape
-    # The red target border is actually in the stored JPEG, while the
-    # subject's interior and the shared preview/inference frame stay untouched.
-    blue, green, red = map(int, decoded[28, 60])
-    assert red > blue + 70 and red > green + 70
+    # Event JPEGs remain clean. Detection geometry is returned as metadata for
+    # the browser overlay and the VLM receives the unannotated image.
+    blue, green, red = np.moveaxis(decoded.astype(np.int16), -1, 0)
+    assert not ((red > 150) & (red - green > 50) & (red - blue > 50)).any()
     assert np.max(np.abs(decoded[60, 60].astype(int) - original[60, 60])) < 5
     assert np.array_equal(frame, original)
     assert main.manager.images[cid] is frame
@@ -429,6 +430,9 @@ async def test_rule_event_saves_boxes_on_inference_frame_without_changing_previe
     assert response_image.headers["content-type"] == "image/jpeg"
     assert response_image.content == image
     assert camera["detection_payload"]["detections"][0]["bbox"] == [24, 28, 100, 92]
+    assert event["bboxes"] == [[24, 28, 100, 92]]
+    assert event["frame_width"] == frame.shape[1]
+    assert event["frame_height"] == frame.shape[0]
     assert event["rule_id"] == response.json()["id"]
     assert camera["present"]["person"]
 
@@ -940,6 +944,25 @@ async def test_event_page_queries_all_rows_and_summary_instead_of_hiding_after_1
     assert summary["retention_days"] == 7 and summary["max_event_storage_mb"] == 2048
 
 
+async def test_event_page_offset_jumps_without_walking_every_page(client):
+    """The timeline locates a time slot by jumping straight to its page."""
+    await login(client)
+    insert_query_events(150, step=0)
+    everything = (await client.get("/api/events/page", params={"limit": 200})).json()
+    assert everything["total"] == 150 and len(everything["items"]) == 150
+
+    jumped = (await client.get("/api/events/page", params={"limit": 60, "offset": 120})).json()
+    assert jumped["total"] == 150 and jumped["has_more"] is False and jumped["next_cursor"] is None
+    assert [item["id"] for item in jumped["items"]] == [
+        item["id"] for item in everything["items"][120:]
+    ]
+    middle = (await client.get("/api/events/page", params={"limit": 60, "offset": 60})).json()
+    assert middle["has_more"] is True and len(middle["items"]) == 60
+    beyond = (await client.get("/api/events/page", params={"limit": 60, "offset": 500})).json()
+    assert beyond["items"] == [] and beyond["has_more"] is False
+    assert (await client.get("/api/events/page", params={"offset": -1})).status_code == 422
+
+
 async def test_event_local_time_filters_and_timeline_include_entire_day(client):
     await login(client)
     # Oct 30 local midnight (UTC+8), then one event every 5 seconds.
@@ -1053,24 +1076,104 @@ async def test_simultaneous_events_only_annotate_their_own_rule_matches(client, 
     events_by_target = {(e['rule_id'], e['target_type']): e for e in main.store.events()}
     assert len(events_by_target) == 5
     expected = [
-        (0, 'person', [True, False, False, False, True]),
-        (1, 'cat', [False, False, False, True, False]),
-        (2, 'person', [False, False, False, False, False]),
-        (3, 'person', [True, False, True, False, True]),
-        (3, 'cat', [False, False, False, True, False]),
+        (0, 'person', [[20, 20, 100, 160], [110, 150, 160, 190]]),
+        (1, 'cat', [[185, 65, 245, 145]]),
+        (2, 'person', []),
+        (3, 'person', [[20, 20, 100, 160], [280, 20, 350, 160], [110, 150, 160, 190]]),
+        (3, 'cat', [[185, 65, 245, 145]]),
     ]
-    for index, label, expected_borders in expected:
+    for index, label, expected_boxes in expected:
         event = events_by_target[(rules[index]['id'], label)]
         decoded = cv2.imdecode(np.frombuffer(Path(event['image_path']).read_bytes(), np.uint8), cv2.IMREAD_COLOR)
         b, g, r = np.moveaxis(decoded.astype(np.int16), -1, 0)
         red = (r > 150) & (r-g > 50) & (r-b > 50)
-        # Sample each top border: two qualifying people, a low-confidence
-        # person, an out-of-zone person, and a different target category.
-        borders = [bool(red[y, x]) for x,y in [(60,20),(140,25),(315,20),(215,65),(135,150)]]
-        assert borders == expected_borders, (event['rule_name'], label, borders)
+        assert not red.any(), (event['rule_name'], label)
+        assert event['bboxes'] == expected_boxes
         if index == 2:
             assert event['event_type'] == 'target_absent'
-            assert not red.any()
     assert np.all(frame == 128)
     # Live metadata keeps every enabled detection; screenshot filtering is local.
     assert len(main.manager.cameras[cid]['detection_payload']['detections']) == 5
+
+
+async def test_event_title_is_generated_after_persistence_and_returned_in_api(client, monkeypatch):
+    from pathlib import Path
+    from aix5_ai.vlm import InternVL3EventWorker
+
+    await login(client)
+    cid = (await client.post('/api/cameras', json={'name':'测试摄像机','rtsp_url':'rtsp://localhost'})).json()['id']
+    rule = await client.post(f'/api/cameras/{cid}/rules', json={
+        'name':'有人进入','target_labels':['person'],'min_hits':1,'confidence_threshold':.5})
+    assert rule.status_code == 200
+    worker = InternVL3EventWorker(main.store); worker.enabled = True
+    ready, release = asyncio.Event(), asyncio.Event()
+    async def infer(job):
+        assert main.store.event(job.event_id)['ai_status']=='processing'
+        assert Path(job.image_path).read_bytes()==b'event-frame'
+        ready.set()
+        await release.wait()
+        return '一人在客厅走动'
+    monkeypatch.setattr(worker,'_infer',infer)
+    monkeypatch.setattr(main,'event_vlm_worker',worker)
+    monkeypatch.setattr(main,'get_detector',lambda _: type('Detector',(),{'infer':lambda self,image:{
+        'detections':[{'class_id':0,'confidence':.9,'bbox':[2,2,10,14]}]}})())
+    monkeypatch.setattr(main,'make_event_snapshot',lambda *_: b'event-frame')
+    await worker.start()
+    main.manager.frame_queues[cid].put_nowait((np.zeros((16,16,3),np.uint8),None,main.manager.generations[cid]))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        event = main.store.events()[0]
+        eid = event['id']
+        # The event is readable before generation has completed.
+        response = await client.get('/api/events/titles', params={'ids':eid})
+        assert response.json()[0]['ai_status']=='processing'
+        release.set()
+        async def wait_done():
+            while main.store.event(eid)['ai_status']!='done':
+                await asyncio.sleep(.02)
+        await asyncio.wait_for(wait_done(),3)
+        title = (await client.get('/api/events/titles',params={'ids':eid})).json()[0]
+        assert title['ai_title']=='一人在客厅走动'
+        assert 'image_path' not in title
+        page = (await client.get('/api/events/page')).json()['items'][0]
+        assert page['ai_title']==title['ai_title']
+        exported = await client.get('/api/events/export',params={'format':'csv'})
+        assert 'ai_title' in exported.text and title['ai_title'] in exported.text
+        assert (await client.get('/api/events/titles',params={'ids':','.join(map(str,range(201)))})).status_code==422
+        await client.post('/api/auth/logout')
+        assert (await client.get('/api/events/titles',params={'ids':eid})).status_code==401
+    finally:
+        release.set()
+        await worker.stop()
+
+
+async def test_large_model_settings_validate_persist_and_do_not_change_camera_rules(client,monkeypatch):
+    from pathlib import Path
+    from aix5_ai.schemas import LargeModelConfig
+    assert (await client.get('/api/large-model')).status_code==401
+    assert (await client.patch('/api/large-model',json={'enabled':False})).status_code==401
+    await login(client)
+    initial=(await client.get('/api/large-model')).json()
+    assert initial['min_interval_seconds']==60 and initial['prompt']==initial['default_prompt']
+    prompt='  画面: 客观描述\n只写一行中文，不推测人物身份。  '
+    response=await client.patch('/api/large-model',json={'enabled':False,'min_interval_seconds':120,'prompt':prompt})
+    assert response.status_code==200
+    saved=response.json()
+    assert saved['prompt']==prompt.strip() and not saved['enabled']
+    assert not main.event_vlm_worker.snapshot()['running']
+    for body in ({'prompt':'  '},{'prompt':'x\x00y'},{'min_interval_seconds':-1},
+                 {'min_interval_seconds':86401},{'min_interval_seconds':.5},
+                 {'min_interval_seconds':True},{'enabled':None},{'prompt':None}):
+        assert (await client.patch('/api/large-model',json=body)).status_code==422
+    assert (await client.get('/api/large-model')).json()['prompt']==saved['prompt']
+    await client.patch('/api/settings',json={'retention_days':3})
+    assert (await client.get('/api/settings')).json()['large_model']['min_interval_seconds']==120
+    assert (await client.get('/api/settings/export')).json()['settings']['large_model']['prompt']==saved['prompt']
+    reopened=Store(main.store.root/'app.db')
+    try:assert reopened.get('settings')['large_model']==LargeModelConfig.model_validate(saved).model_dump()
+    finally:reopened.close()
+    # Runtime options update without changing service/camera processes.
+    response=await client.patch('/api/large-model',json={'enabled':True,'min_interval_seconds':0})
+    assert response.status_code==200 and response.json()['enabled']
+    assert main.event_vlm_worker.min_interval_seconds==0
+    assert main.event_vlm_worker.prompt==prompt.strip()

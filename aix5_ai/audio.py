@@ -24,6 +24,7 @@ from .media_scheduling import ProcessReadWatchdog, terminate_process
 
 RATE = 48000
 SAMPLES = 960  # 20 ms, mono
+AUDIO_LEVEL_EVERY = 5  # measure the meter every 100 ms, not every 20 ms chunk
 
 
 def parse_rate(value):
@@ -174,14 +175,18 @@ class AudioSource:
                 self.camera["audio_decoded_samples"] = self.sequence * SAMPLES
                 now = time.monotonic()
                 self.chunks.append((self.sequence, now, pcm))
-                db, level = audio_level(pcm)
-                self.camera.update(
-                    audio_dbfs=db,
-                    audio_level=level,
-                    audio_last_at=datetime.datetime.now(
-                        datetime.timezone.utc
-                    ).isoformat(),
-                )
+                if self.sequence % AUDIO_LEVEL_EVERY == 1:
+                    # The page polls levels a few times per second; measuring
+                    # every 20 ms chunk cost more loop time than the meter is
+                    # worth on a busy board.
+                    db, level = audio_level(pcm)
+                    self.camera.update(
+                        audio_dbfs=db,
+                        audio_level=level,
+                        audio_last_at=datetime.datetime.now(
+                            datetime.timezone.utc
+                        ).isoformat(),
+                    )
                 self.changed.set()
                 self.changed = asyncio.Event()
                 if self.sequence % 8 == 0:

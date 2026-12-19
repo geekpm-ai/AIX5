@@ -29,6 +29,7 @@ from .event_images import make_event_snapshot
 from .ddns import DdnsClient, DDNS_PROVIDER_CATALOG, SUPPORTED_PROVIDERS
 from .network import snapshot as network_snapshot
 from .body_bridge import BodyInferenceBridge, BODY_MODEL
+from .vlm import InternVL3EventWorker, VlmJob, fallback_event_title
 from .inference import (
     get_detector,
     hbm_runtime,
@@ -65,11 +66,21 @@ from .schemas import (
     SettingsPatch,
     RemoteAccessConfig,
     RemoteAccessPatch,
+    LargeModelConfig,
+    LargeModelPatch,
 )
 from pydantic import ValidationError
 from .store import Store
 from .web_ui import INDEX as WEB_INDEX
-from .webrtc import create_offer_answer, close_peers, peer_connections, PeerLimitError
+from .webrtc import (
+    create_offer_answer,
+    close_peers,
+    peer_camera,
+    peer_connections,
+    peer_created,
+    peer_tracks,
+    PeerLimitError,
+)
 
 logging.basicConfig(
     level=os.getenv("AIX5_LOG_LEVEL", "INFO"),
@@ -101,8 +112,10 @@ auth_lock = asyncio.Lock()
 settings_lock = asyncio.Lock()
 onvif_events = OnvifEventHub()
 rtsp_output = None
+event_vlm_worker = None
 body_bridges = {}
 body_bridge_lock = asyncio.Lock()
+body_bridge_restarts = 0
 ddns_status = {
     "state": "disabled",
     "last_update": None,
@@ -141,6 +154,7 @@ def camera_view(c):
             "video_encoded_frames",
             "video_encode_ms",
             "video_encode_work_ms",
+            "video_dropped_frames",
             "rtsp_output_status",
             "rtsp_output_error",
             "rtsp_video_packets",
@@ -389,7 +403,9 @@ async def restart_ddns_task():
 
 
 async def ensure_body_bridge(cid: str):
+    global body_bridge_restarts
     async with body_bridge_lock:
+        trackers = {}
         camera = manager.cameras.get(cid)
         shared = body_bridges.get("_shared")
         if camera is None or camera.get("model_id") != "body" or not camera.get("enabled", True):
@@ -405,6 +421,9 @@ async def ensure_body_bridge(cid: str):
         # process failure while the application itself stays alive. Recreate
         # the single shared detector before the next camera submits a frame.
         if shared is not None and not shared.is_alive():
+            trackers = dict(shared._trackers)
+            log.warning("重建人体检测进程: %s", shared.snapshot())
+            body_bridge_restarts += 1
             for key, value in list(body_bridges.items()):
                 if value is shared:
                     body_bridges.pop(key, None)
@@ -413,6 +432,7 @@ async def ensure_body_bridge(cid: str):
         if shared is None:
             shared = BodyInferenceBridge("shared", BODY_MODEL)
             await shared.start()
+            shared._trackers.update(trackers)
             body_bridges["_shared"] = shared
         body_bridges[cid] = shared
 
@@ -574,7 +594,7 @@ async def inference_loop(cid):
                     continue
                 # Each event has its own relevant targets, even when several
                 # rules fire on the same frame. Absence events have no target
-                # to outline, including when a person is outside the zone.
+                # geometry, including when a person is outside the zone.
                 boxes = [] if event["event_type"] == "target_absent" else matching_detections(
                     detections, evaluated_rules[event["rule_id"]],
                     event["target_type"], (width, height),
@@ -600,6 +620,12 @@ async def inference_loop(cid):
                     "target_type": event["target_type"],
                     "confidence": event["confidence"],
                     "bbox": event["bbox"],
+                    # Keep detection geometry as metadata. The persisted JPEG
+                    # stays clean for VLM input, while the web page draws the
+                    # matching targets in an external canvas overlay.
+                    "bboxes": [detection["bbox"] for detection in boxes],
+                    "frame_width": width,
+                    "frame_height": height,
                     "timestamp": datetime.datetime.now(
                         datetime.timezone.utc
                     ).isoformat(),
@@ -607,8 +633,23 @@ async def inference_loop(cid):
                     "created": time.time(),
                     "image_path": str(EVENTS / f"{eid}.jpg"),
                     "size": len(image),
+                    # The event is visible immediately with the rule title;
+                    # InternVL3 fills ai_title asynchronously after the
+                    # screenshot has been persisted.
+                    "ai_title": fallback_event_title(event),
+                    "ai_status": "pending" if event_vlm_worker and event_vlm_worker.enabled else "disabled",
                 }
                 await run_worker(store.insert_event, payload, image)
+                if event_vlm_worker and event_vlm_worker.enabled:
+                    event_vlm_worker.enqueue(
+                        VlmJob(
+                            event_id=eid,
+                            image_path=payload["image_path"],
+                            camera_name=camera["name"],
+                            event_type=event["event_type"],
+                            target_type=event["target_type"],
+                        )
+                    )
                 # Persistence yields to rule edits/deletion. Never publish an
                 # old-condition trigger into the newly configured rule sensor.
                 if rule_event_is_current(event):
@@ -637,13 +678,14 @@ async def inference_loop(cid):
 
 
 async def startup():
-    global store, inference_executor, rtsp_output
+    global store, inference_executor, rtsp_output, event_vlm_worker
     onvif_events.reset()
     if hbm_runtime is not None:
         inference_executor = ProcessPoolExecutor(
             max_workers=1, mp_context=multiprocessing.get_context("spawn")
         )
     store = await run_worker(Store)
+    event_vlm_worker = InternVL3EventWorker(store, _large_model_config())
     rtsp_output = RtspOutputManager(manager, store.root)
     manager.status_listener = camera_state
     settings = _reconcile_saved_base_url(store.get("settings"))
@@ -677,6 +719,7 @@ async def startup():
     await onvif_gateway.start_discovery()
     tasks["_retention"] = asyncio.create_task(retention_loop())
     await restart_ddns_task()
+    await event_vlm_worker.start()
 
 
 async def retention_loop():
@@ -696,18 +739,23 @@ async def retention_loop():
 
 
 async def shutdown():
-    global store, inference_executor, rtsp_output
+    global store, inference_executor, rtsp_output, event_vlm_worker
     # Stop media consumers before closing capture fds and BPU resources.
     if rtsp_output is not None:
         await rtsp_output.stop()
+    if event_vlm_worker is not None:
+        await event_vlm_worker.stop()
+        event_vlm_worker = None
     await close_peers()
-    for bridge in set(body_bridges.values()):
-        await bridge.close()
-    body_bridges.clear()
+    # Cancel inference loops before closing their bridge, otherwise a close
+    # wakes pending requests and they can spawn a new pair during shutdown.
     for task in tasks.values():
         task.cancel()
     await asyncio.gather(*tasks.values(), return_exceptions=True)
     tasks.clear()
+    for bridge in set(body_bridges.values()):
+        await bridge.close()
+    body_bridges.clear()
     if inference_executor is not None:
         executor, inference_executor = inference_executor, None
         await asyncio.to_thread(executor.shutdown, wait=True, cancel_futures=True)
@@ -828,9 +876,30 @@ async def logout(
 async def status(request: Request, _: bool = Depends(auth)):
     system = metrics.snapshot()
     system["webrtc_viewers"] = len(peer_connections)
+    # Stale or hidden viewers keep costing packetization and SRTP work, so
+    # expose each peer's state, age and delivered/dropped frame counts.
+    now = time.monotonic()
+    peers = []
+    for pc, camera_id in peer_camera.items():
+        track = peer_tracks.get(pc)
+        peers.append(
+            {
+                "camera_id": camera_id,
+                "state": pc.connectionState,
+                "age_seconds": round(now - peer_created.get(pc, now), 1),
+                "frames_out": getattr(track, "frames_out", 0),
+                "dropped": getattr(track, "dropped", 0),
+                "queued": track.queue.qsize() if track is not None else 0,
+            }
+        )
+    system["webrtc_peers"] = peers
     system["webrtc_codec"] = "H264 on demand"
     system["video_encoders"] = list(codec_tuning.encoder_states.values())
     system["rtsp_output"] = rtsp_output.snapshot() if rtsp_output else None
+    system["event_description"] = event_vlm_worker.snapshot() if event_vlm_worker else {"enabled": False}
+    bridge = body_bridges.get("_shared")
+    system["body_detection"] = {**(bridge.snapshot() if bridge else {"alive": False}),
+                                "restarts": body_bridge_restarts}
     return {
         "system": system,
         "cameras": [camera_view(c) for c in manager.cameras.values()],
@@ -1064,7 +1133,7 @@ async def onvif_snapshot(cid: str, request: Request):
     await _onvif_basic_auth(request)
     if cid not in manager.cameras:
         raise HTTPException(404, "摄像头不存在")
-    image = manager.frames.get(cid)
+    image = manager.frames.get(cid) or await run_worker(manager.snapshot, cid)
     if not image:
         raise HTTPException(404, "尚未收到视频帧")
     return Response(image, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
@@ -1291,12 +1360,13 @@ async def event_page(
     start: str | None = None,
     end: str | None = None,
     cursor: str | None = None,
+    offset: int = Query(default=0, ge=0, le=1_000_000),
     limit: int = Query(default=60, ge=1, le=200),
     _: bool = Depends(auth),
 ):
     first, last = _event_time_range(start, end)
     page = await run_worker(store.event_page, camera_id, event_type, target_type,
-                            first, last, _event_cursor(cursor), limit)
+                            first, last, _event_cursor(cursor), limit, offset)
     page["next_cursor"] = (
         _encode_event_cursor(page["items"][-1]) if page["has_more"] else None
     )
@@ -1337,6 +1407,14 @@ async def event_summary(_: bool = Depends(auth)):
     settings = store.get("settings", {})
     return {**summary, "retention_days": settings.get("retention_days", 7),
             "max_event_storage_mb": settings.get("max_event_storage_mb", 2048)}
+
+
+@app.get("/api/events/titles")
+async def event_titles(ids: str = Query(max_length=8000), _: bool = Depends(auth)):
+    event_ids = list(dict.fromkeys(part for part in ids.split(",") if part))
+    if len(event_ids) > 200:
+        raise HTTPException(422, "一次最多读取200条事件标题")
+    return await run_worker(store.event_ai_titles, event_ids)
 
 
 @app.get("/api/events")
@@ -1383,6 +1461,7 @@ async def export_events(
         "event_type",
         "target_type",
         "confidence",
+        "ai_title",
         "screenshot_url",
     ]
 
@@ -1486,6 +1565,39 @@ def _public_event_rows(rows, request: Request, *, base=None, token=None):
 @app.get("/api/settings")
 async def settings(request: Request, _: bool = Depends(auth)):
     return public_settings(request)
+
+
+def _large_model_config():
+    return LargeModelConfig.model_validate(store.get("settings", {}).get("large_model", {})).model_dump()
+
+
+def large_model_public():
+    return {
+        **_large_model_config(),
+        "model_name": "InternVL3 1B",
+        "default_prompt": DEFAULT_SETTINGS["large_model"]["prompt"],
+        "status": event_vlm_worker.snapshot() if event_vlm_worker else {"enabled": False, "available": False},
+    }
+
+
+@app.get("/api/large-model")
+async def get_large_model(_: bool = Depends(auth)):
+    return large_model_public()
+
+
+@app.patch("/api/large-model")
+async def patch_large_model(req: LargeModelPatch, _: bool = Depends(auth)):
+    async with settings_lock:
+        try:
+            config = LargeModelConfig.model_validate({**_large_model_config(), **req.model_dump(exclude_unset=True)}).model_dump()
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors(include_context=False))
+        saved = store.get("settings", {})
+        saved["large_model"] = config
+        store.set("settings", saved)
+        if event_vlm_worker is not None:
+            await event_vlm_worker.configure(config)
+        return large_model_public()
 
 
 @app.get("/api/network/status")
@@ -1598,10 +1710,15 @@ async def export_settings(_: bool = Depends(auth)):
 
 @app.get("/api/cameras/{cid}/preview.jpg")
 async def preview(cid: str, _: bool = Depends(auth)):
-    if cid not in manager.frames:
+    # Hardware NV12 cameras have no background JPEG preview; encode the latest
+    # frame only when a page actually asks for one.
+    image = manager.frames.get(cid)
+    if image is None:
+        image = await run_worker(manager.snapshot, cid)
+    if not image:
         raise HTTPException(404, "尚未收到视频帧")
     return Response(
-        manager.frames[cid],
+        image,
         media_type="image/jpeg",
         headers={"Cache-Control": "no-store"},
     )

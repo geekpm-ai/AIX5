@@ -103,6 +103,16 @@ def test_event_write_is_atomic_and_rollback_cleans_image(store, tmp_path):
     assert store.event("bad") is None
 
 
+def test_async_event_title_update_preserves_screenshot_and_payload(store, tmp_path):
+    entry = event(tmp_path, "ai-title")
+    store.insert_event(entry, b"original")
+    assert store.update_event_ai_title("ai-title", "客厅有人活动", "done")
+    saved = store.event("ai-title")
+    assert saved["ai_title"] == "客厅有人活动"
+    assert saved["ai_status"] == "done"
+    assert Path(saved["image_path"]).read_bytes() == b"original"
+
+
 def test_retention_cleans_oldest_images_to_low_watermark(store, tmp_path):
     for i in range(3):
         store.insert_event(event(tmp_path, str(i), created=time.time() - i), b"jpeg")
@@ -271,3 +281,28 @@ def test_event_range_filters_page_counts_and_complete_day_histogram(store, tmp_p
     filtered = store.event_timeline(1100, 1400, "a", target_type="person")
     assert sum(filtered.values()) == len(expected)
     assert store.event_summary() == {"total": 620, "oldest": 1000, "newest": 1619, "event_bytes": 2480}
+
+
+def test_vlm_interval_applies_globally_and_survives_restart(store,tmp_path):
+    for eid,camera in [('one','camera-a'),('two','camera-b'),('three','camera-a')]:
+        store.insert_event({**event(tmp_path,eid), 'camera_id':camera,'ai_status':'pending'},b'jpeg')
+    first=store.claim_event_ai_job(60,now=1000)
+    assert first and first['ai_started_at']==1000
+    store.update_event_ai_title(first['id'],'标题','done')
+    assert store.claim_event_ai_job(60,now=1059) is None
+    other=Store(tmp_path/'app.db')
+    try:
+        assert other.claim_event_ai_job(120,now=1060) is None
+        second=other.claim_event_ai_job(60,now=1060)
+        assert second['camera_id']!=first['camera_id']
+        assert other.claim_event_ai_job(0,now=1060) is not None
+    finally:other.close()
+
+
+def test_late_event_persistence_after_switch_off_is_paused(store,tmp_path):
+    settings=store.get('settings');settings['large_model']['enabled']=False;store.set('settings',settings)
+    store.insert_event({**event(tmp_path,'late'),'ai_status':'pending'},b'jpeg')
+    assert store.event('late')['ai_status']=='paused'
+    assert store.claim_event_ai_job() is None
+    store.recover_event_ai_jobs()
+    assert store.claim_event_ai_job()['id']=='late'

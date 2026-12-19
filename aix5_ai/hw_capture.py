@@ -45,6 +45,18 @@ def make_web_preview(bgr, jpg=None, max_width=960):
     return encoded.tobytes() if ok else None
 
 
+def encode_web_preview(frame, jpg=None, max_width=960):
+    """Encode a preview JPEG from either a BGR frame or a hardware NV12 frame.
+
+    Hardware decode delivers NV12 for every camera, and the body detector
+    consumes it directly. Snapshots still need BGR, so convert here instead of
+    leaving the JPEG preview path empty for that model.
+    """
+    if frame.ndim == 2:
+        frame = cv2.cvtColor(frame, cv2.COLOR_YUV2BGR_NV12)
+    return make_web_preview(frame, jpg, max_width)
+
+
 class HardwareCapture:
     def __init__(self, camera, on_frame, on_status=None, allow_software=None):
         self.allow_software = allow_software or (lambda: False)
@@ -464,6 +476,25 @@ class HardwareManager:
         self.generations = {}
         self.status_listener = None
 
+    def snapshot(self, cid):
+        """Encode the camera's latest decoded frame for an on-demand request.
+
+        Background JPEG previews only exist on the software path, so a
+        hardware NV12 camera encodes here when the rule editor, the ONVIF
+        snapshot URI or MJPEG actually asks for a picture. Encoding on every
+        camera continuously would cost roughly two thirds of a core on X5.
+        """
+        frame = self.native_images.get(cid)
+        jpg = None
+        if frame is None:
+            frame = self.images.get(cid)
+            jpg = self.raw_frames.get(cid)
+        if frame is None:
+            return None
+        return encode_web_preview(
+            frame, jpg, int(self.preview_resolution.split("x")[0])
+        )
+
     def clear_frames(self, cid):
         self.generations[cid] = self.generations.get(cid, 0) + 1
         for mapping in (
@@ -584,7 +615,9 @@ class HardwareManager:
                 # The official body detector consumes NV12 directly. Keep the
                 # hardware-decoded frame in the analysis queue and avoid a
                 # CPU NV12->BGR conversion that would otherwise be discarded
-                # by the body bridge.
+                # by the body bridge. Snapshots for this model are encoded on
+                # demand by HardwareManager.snapshot instead of paying for a
+                # JPEG on every camera, every second.
                 q = self.frame_queues[cid]
                 if q.full():
                     q.get_nowait()
@@ -594,20 +627,23 @@ class HardwareManager:
             if cid in self.cameras and generation == self.generations[cid]:
                 self._publish_analysis(camera, None, bgr, time.monotonic())
 
+    def _schedule_preview(self, camera, jpg, frame, now):
+        cid = camera["id"]
+        if now < self.preview_next.get(cid, 0):
+            return
+        # JPEG is the snapshot/fallback path. Keep its encode work bounded
+        # independently of WebRTC, especially for three 1080p sources.
+        self.preview_next[cid] = now + 1 / min(float(camera.get("preview_fps", 5)), 2)
+        self.preview_latest[cid] = (frame, jpg, self.generations[cid])
+        task = self.preview_tasks.get(cid)
+        if task is None or task.done():
+            self.preview_tasks[cid] = asyncio.create_task(self._preview_worker(cid))
+
     def _publish_analysis(self, camera, jpg, bgr, now):
         cid = camera["id"]
         self.raw_frames[cid] = jpg
         self.images[cid] = bgr
-        if now >= self.preview_next.get(cid, 0):
-            # JPEG is the snapshot/fallback path. Keep its encode work bounded
-            # independently of WebRTC, especially for three 1080p sources.
-            self.preview_next[cid] = now + 1 / min(
-                float(camera.get("preview_fps", 5)), 2
-            )
-            self.preview_latest[cid] = (bgr, jpg, self.generations[cid])
-            task = self.preview_tasks.get(cid)
-            if task is None or task.done():
-                self.preview_tasks[cid] = asyncio.create_task(self._preview_worker(cid))
+        self._schedule_preview(camera, jpg, bgr, now)
         q = self.frame_queues[cid]
         if q.full():
             q.get_nowait()
@@ -615,10 +651,10 @@ class HardwareManager:
 
     async def _preview_worker(self, cid):
         while cid in self.preview_latest and cid in self.cameras:
-            bgr, jpg, generation = self.preview_latest.pop(cid)
+            frame, jpg, generation = self.preview_latest.pop(cid)
             resolution = self.preview_resolution
             preview = await asyncio.to_thread(
-                make_web_preview, bgr, jpg, int(resolution.split("x")[0])
+                encode_web_preview, frame, jpg, int(resolution.split("x")[0])
             )
             if resolution != self.preview_resolution:
                 continue

@@ -68,6 +68,7 @@ class Store:
             or "allow_software_fallback" not in settings
             or "timezone" not in settings
             or "remote_access" not in settings
+            or "large_model" not in settings
         ):
             self.set("settings", {**DEFAULT_SETTINGS, **settings})
         # Preserve all existing credentials, including older installations.
@@ -334,6 +335,12 @@ class Store:
 
     @synchronized
     def insert_event(self, event, image=None):
+        # A switch-off can race screenshot persistence in a background
+        # thread. Mark that late queued event paused inside the same lock
+        # used to save settings, so it cannot remain "generating" forever.
+        if (event.get("ai_status") == "pending"
+                and not self.get("settings", {}).get("large_model", {}).get("enabled", True)):
+            event["ai_status"] = "paused"
         path = Path(event["image_path"])
         temp_path = None
         published = False
@@ -397,7 +404,7 @@ class Store:
 
     @synchronized
     def event_batch(self, cid=None, event_type=None, target_type=None, start=None,
-                    end=None, cursor=None, limit=60):
+                    end=None, cursor=None, limit=60, offset=0):
         """Fetch one bounded batch, with a stable tie-breaker for equal timestamps."""
         clauses, args = self._event_filter(cid, event_type, target_type, start, end)
         if cursor is not None:
@@ -406,7 +413,8 @@ class Store:
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         rows = self.db.execute(
             "SELECT id,created,payload FROM detections" + where
-            + " ORDER BY created DESC,id DESC LIMIT ?", [*args, int(limit)]
+            + " ORDER BY created DESC,id DESC LIMIT ? OFFSET ?",
+            [*args, int(limit), max(0, int(offset))],
         ).fetchall()
         # The indexed columns are authoritative even for legacy payloads.
         return [{**json.loads(row["payload"]), "id": row["id"], "created": row["created"]}
@@ -414,11 +422,12 @@ class Store:
 
     @synchronized
     def event_page(self, cid=None, event_type=None, target_type=None, start=None,
-                   end=None, cursor=None, limit=60):
+                   end=None, cursor=None, limit=60, offset=0):
         clauses, args = self._event_filter(cid, event_type, target_type, start, end)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         total = self.db.execute("SELECT COUNT(*) FROM detections" + where, args).fetchone()[0]
-        rows = self.event_batch(cid, event_type, target_type, start, end, cursor, limit + 1)
+        rows = self.event_batch(cid, event_type, target_type, start, end, cursor,
+                                limit + 1, offset)
         return {"items": rows[:limit], "total": total, "has_more": len(rows) > limit}
 
     @synchronized
@@ -447,6 +456,92 @@ class Store:
             "SELECT payload FROM detections WHERE id=?", (eid,)
         ).fetchone()
         return json.loads(row["payload"]) if row else None
+
+    @synchronized
+    def update_event_ai_title(self, eid, title, status="done", error=None,
+                              duration_ms=None, retry_at=None):
+        """Update the asynchronous InternVL3 title without replacing the image."""
+
+        row = self.db.execute(
+            "SELECT payload FROM detections WHERE id=?", (eid,)
+        ).fetchone()
+        if row is None:
+            return False
+        payload = json.loads(row["payload"])
+        if title is not None:
+            payload["ai_title"] = title
+        payload["ai_status"] = status
+        payload["ai_updated_at"] = time.time()
+        payload["ai_retry_at"] = retry_at
+        if duration_ms is not None:
+            payload["ai_duration_ms"] = duration_ms
+        if status == "done":
+            payload["ai_model"] = "InternVL3-1B"
+        if error:
+            payload["ai_error"] = str(error)[:240]
+        else:
+            payload.pop("ai_error", None)
+        with self.db:
+            self.db.execute(
+                "UPDATE detections SET payload=? WHERE id=?",
+                (json.dumps(payload, ensure_ascii=False), eid),
+            )
+        return True
+
+    @synchronized
+    def recover_event_ai_jobs(self):
+        with self.db:
+            self.db.execute(
+                "UPDATE detections SET payload=json_set(payload,'$.ai_status','pending') "
+                "WHERE json_extract(payload,'$.ai_status') IN ('processing','paused')"
+            )
+
+    @synchronized
+    def pause_event_ai_jobs(self):
+        with self.db:
+            self.db.execute(
+                "UPDATE detections SET payload=json_set(payload,'$.ai_status','paused') "
+                "WHERE json_extract(payload,'$.ai_status') IN ('processing','pending')"
+            )
+
+    @synchronized
+    def event_ai_titles(self, ids):
+        if not ids:
+            return []
+        rows = self.db.execute(
+            "SELECT id,payload FROM detections WHERE id IN (" + ','.join('?' for _ in ids) + ")",
+            ids,
+        ).fetchall()
+        return [{"id": row["id"], **{key: json.loads(row["payload"]).get(key)
+                                    for key in ("ai_title", "ai_status", "ai_duration_ms")}}
+                for row in rows]
+
+    @synchronized
+    def claim_event_ai_job(self, min_interval_seconds=0, now=None):
+        """Read only queued records, never backfill unrelated historical events."""
+        now = time.time() if now is None else now
+        with self.db:
+            last_started = self.get("vlm_last_started_at", 0)
+            if last_started and now < last_started + min_interval_seconds:
+                return None
+            row = self.db.execute(
+                "SELECT payload FROM detections WHERE json_extract(payload,'$.ai_status')='pending' "
+                "AND COALESCE(json_extract(payload,'$.ai_retry_at'),0)<=? "
+                "ORDER BY created,id LIMIT 1", (now,)
+            ).fetchone()
+            if row is None:
+                return None
+            event = json.loads(row['payload'])
+            event['ai_status'] = 'processing'
+            event['ai_started_at'] = now
+            event['ai_attempts'] = event.get('ai_attempts', 0) + 1
+            self.db.execute("UPDATE detections SET payload=? WHERE id=?",
+                            (json.dumps(event, ensure_ascii=False), event['id']))
+            self.db.execute(
+                "INSERT INTO kv(key,value) VALUES ('vlm_last_started_at',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (json.dumps(now),)
+            )
+            return event
 
     @synchronized
     def purge(self, days, max_bytes):

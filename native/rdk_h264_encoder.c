@@ -171,9 +171,12 @@ static void *stream_output(void *opaque){
     free(encoded);return NULL;
 }
 int main(int argc,char **argv){
-    if(argc!=5)return 2;
+    if(argc!=5&&argc!=6)return 2;
     int fd=atoi(argv[1]),target_width=atoi(argv[2]),target_height=atoi(argv[3]),fps=atoi(argv[4]);
     if(target_width<16||target_height<16||fps<1||fps>120)return 2;
+    // Optional fifth argument: target bitrate in bit/s. Zero or out-of-range
+    // values fall back to the per-resolution default below.
+    int bitrate=argc==6?atoi(argv[5]):0;
     int pipe_fd=dup(STDOUT_FILENO);
     if(pipe_fd<0||fcntl(pipe_fd,F_SETFL,fcntl(pipe_fd,F_GETFL)|O_NONBLOCK)<0)return 3;
     dup2(STDERR_FILENO,STDOUT_FILENO);setvbuf(stderr,NULL,_IONBF,0);
@@ -193,7 +196,8 @@ int main(int argc,char **argv){
     struct SwsContext *scaler=NULL;
     if(width!=target_width||height!=target_height)scaler=sws_getContext(width,height,AV_PIX_FMT_NV12,target_width,target_height,AV_PIX_FMT_NV12,SWS_FAST_BILINEAR,NULL,NULL,NULL);
     if((width!=target_width||height!=target_height)&&!scaler)return 6;
-    void *encoder=aix5_encoder_open(target_width,target_height,fps,target_width>=1920?4000000:1500000);if(!encoder){fprintf(stderr,"AIX5_STREAM_ERROR stage=encoder_open width=%d height=%d fps=%d\n",target_width,target_height,fps);return 7;}
+    if(bitrate<200000||bitrate>20000000)bitrate=target_width>=1920?4000000:1500000;
+    void *encoder=aix5_encoder_open(target_width,target_height,fps,bitrate);if(!encoder){fprintf(stderr,"AIX5_STREAM_ERROR stage=encoder_open width=%d height=%d fps=%d\n",target_width,target_height,fps);return 7;}
     OutputContext output_context={encoder,pipe_fd,target_width,target_height};pthread_t output_thread;
     if(pthread_create(&output_thread,NULL,stream_output,&output_context)!=0)return 8;
     uint64_t last_seq=0,origin=0,frame_index=0;unsigned input_timeouts=0,consecutive_timeouts=0;
